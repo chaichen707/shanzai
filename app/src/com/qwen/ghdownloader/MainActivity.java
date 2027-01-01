@@ -36,6 +36,7 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
@@ -113,6 +114,11 @@ public class MainActivity extends Activity {
     private View rowThreads, rowLimit;         // 下载参数行（受显示开关控制）
     private boolean drawerOpen = false;
     private boolean logExpanded = false;
+    // 边缘滑动手势状态
+    private boolean drawerDragging = false;    // 正在跟手拖动抽屉
+    private boolean dragOpenAtStart = false;   // 拖动开始时抽屉是否已打开（true=关闭拖动，false=打开拖动）
+    private boolean edgeCandidate = false;     // 本次触摸起始点在左边缘，可能是打开手势
+    private float dragStartX, dragStartY;
 
     private final List<Candidate> candidates = new ArrayList<>();
     private final List<CheckBox> checkBoxes = new ArrayList<>();
@@ -1189,7 +1195,7 @@ public class MainActivity extends Activity {
         card3.addView(logHint);
         mainRoot.addView(card3);
 
-        rootScroll = new ScrollView(this);
+        rootScroll = new GestureScrollView(this);
         rootScroll.setFillViewport(true);
         rootScroll.setClipToPadding(false);
         rootScroll.addView(mainRoot, new ViewGroup.LayoutParams(
@@ -1202,8 +1208,32 @@ public class MainActivity extends Activity {
         scrim.setBackgroundColor(Color.parseColor("#59000000"));
         scrim.setAlpha(0f);
         scrim.setVisibility(View.GONE);
-        scrim.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { closeDrawer(); }
+        scrim.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN) {
+                    dragStartX = e.getX();
+                    dragStartY = e.getY();
+                    dragOpenAtStart = true;
+                    return true;
+                }
+                if (a == MotionEvent.ACTION_MOVE) {
+                    float dx = e.getX() - dragStartX, dy = e.getY() - dragStartY;
+                    if (!drawerDragging && dx < -dp(12) && Math.abs(dx) > Math.abs(dy) * 1.2f) {
+                        drawerDragging = true;
+                        drawerPanel.animate().cancel();
+                        scrim.animate().cancel();
+                    }
+                    if (drawerDragging) handleDrawerDrag(e);
+                    return true;
+                }
+                if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    if (drawerDragging) handleDrawerDrag(e);
+                    else closeDrawer();   // 纯点击遮罩 = 关闭（保持原行为）
+                    return true;
+                }
+                return true;
+            }
         });
         rootFrame.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1514,6 +1544,59 @@ public class MainActivity extends Activity {
         if (checkUpdateBtn != null) checkUpdateBtn.setVisibility(showPref("show_check_update") ? View.VISIBLE : View.GONE);
         if (refreshBtn != null) refreshBtn.setVisibility(showPref("show_check_update") ? View.VISIBLE : View.GONE);
         if (exportLogBtn != null) exportLogBtn.setVisibility(showPref("show_export_log") ? View.VISIBLE : View.GONE);
+    }
+
+    /** 抽屉跟手拖动：关闭中向左拖 / 打开中向右拖统一处理；松手按位移过半决定开或关 */
+    private void handleDrawerDrag(MotionEvent e) {
+        float w = drawerPanel.getWidth();
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_MOVE) {
+            float dx = e.getX() - dragStartX;
+            float tx = dragOpenAtStart
+                    ? Math.max(-w, Math.min(0f, dx))
+                    : Math.max(-w, Math.min(0f, -w + Math.max(0f, dx)));
+            drawerPanel.setTranslationX(tx);
+            scrim.setAlpha(Math.max(0f, Math.min(1f, 1f + tx / w)));
+        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            drawerDragging = false;
+            edgeCandidate = false;
+            float tx = drawerPanel.getTranslationX();
+            boolean openEnd = dragOpenAtStart ? (-tx < w * 0.5f) : (-tx > w * 0.5f);
+            if (openEnd) openDrawer();
+            else closeDrawer();
+        }
+    }
+
+    /** 主内容 ScrollView：左边缘（24dp 内）横向右滑打开抽屉并跟手；其余触摸走正常滚动 */
+    private class GestureScrollView extends ScrollView {
+        GestureScrollView(Context c) { super(c); }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+            if (drawerDragging) return true;
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN) {
+                dragStartX = e.getX();
+                dragStartY = e.getY();
+                edgeCandidate = !drawerOpen && dragStartX < dp(24);
+            } else if (a == MotionEvent.ACTION_MOVE && edgeCandidate) {
+                float dx = e.getX() - dragStartX, dy = e.getY() - dragStartY;
+                if (dx > dp(12) && Math.abs(dx) > Math.abs(dy) * 1.2f) {
+                    drawerDragging = true;
+                    dragOpenAtStart = false;
+                    drawerPanel.animate().cancel();
+                    scrim.animate().cancel();
+                    scrim.setVisibility(View.VISIBLE);
+                    scrim.setAlpha(0f);
+                    return true;
+                }
+            }
+            return super.onInterceptTouchEvent(e);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (drawerDragging && !dragOpenAtStart) { handleDrawerDrag(e); return true; }
+            return super.onTouchEvent(e);
+        }
     }
 
     private void updateSelectedCount() {
