@@ -48,6 +48,7 @@ import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -94,7 +95,7 @@ import org.json.JSONObject;
 public class MainActivity extends Activity {
 
     private EditText urlInput, mirrorInput;
-    private CheckBox mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck, autoUpdateCheck;
+    private Switch mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck, autoUpdateCheck;
     private Button parseBtn, pasteBtn, downloadBtn, pauseBtn, cancelBtn, retryFailedBtn,
             selectAllBtn, clearHistoryBtn, exportLogBtn;
     private Spinner threadSpinner, limitSpinner;
@@ -1310,13 +1311,13 @@ public class MainActivity extends Activity {
         dCard1.addView(rowLimit);
         this.rowLimit = rowLimit;
 
-        wifiCheck = new CheckBox(this);
+        wifiCheck = new Switch(this);
         wifiCheck.setText("仅 WiFi 下载");
         wifiCheck.setTextSize(12);
         wifiCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(wifiCheck);
 
-        mirrorCheck = new CheckBox(this);
+        mirrorCheck = new Switch(this);
         mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
         mirrorCheck.setTextSize(12);
         mirrorCheck.setTextColor(COL_CHECK_TEXT);
@@ -1358,7 +1359,7 @@ public class MainActivity extends Activity {
         dCard2.addView(shortcutBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        floatBallCheck = new CheckBox(this);
+        floatBallCheck = new Switch(this);
         floatBallCheck.setText("悬浮球入口（其他应用上方的小球，点一下回到闪载）");
         floatBallCheck.setTextSize(12);
         floatBallCheck.setTextColor(COL_CHECK_TEXT);
@@ -1368,7 +1369,7 @@ public class MainActivity extends Activity {
         });
         dCard2.addView(floatBallCheck);
 
-        notifyEntryCheck = new CheckBox(this);
+        notifyEntryCheck = new Switch(this);
         notifyEntryCheck.setText("通知栏常驻入口（下拉通知点一下进入闪载）");
         notifyEntryCheck.setTextSize(12);
         notifyEntryCheck.setTextColor(COL_CHECK_TEXT);
@@ -1405,7 +1406,7 @@ public class MainActivity extends Activity {
         dCard4.addView(exportLogBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        autoUpdateCheck = new CheckBox(this);
+        autoUpdateCheck = new Switch(this);
         autoUpdateCheck.setText("每次启动自动检查并下载新版本（GitHub 仓库最新 Release 的 APK）");
         autoUpdateCheck.setTextSize(12);
         autoUpdateCheck.setTextColor(COL_CHECK_TEXT);
@@ -1484,7 +1485,7 @@ public class MainActivity extends Activity {
     private boolean showPref(String key) { return prefs().getBoolean(key, true); }
 
     private void addShowToggle(LinearLayout parent, String label, final String key) {
-        CheckBox cb = new CheckBox(this);
+        Switch cb = new Switch(this);
         cb.setText("显示：" + label);
         cb.setTextSize(12);
         cb.setTextColor(COL_CHECK_TEXT);
