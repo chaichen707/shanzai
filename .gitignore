@@ -23,3 +23,6 @@ local.properties
 *.iml
 .DS_Store
 Thumbs.db
+
+# 仅保留 release/ 下的正式安装包
+!release/*.apk

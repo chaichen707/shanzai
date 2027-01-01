@@ -16,6 +16,14 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 完整使用说明见 [使用说明.md](使用说明.md)。
 
+## 下载安装
+
+终版安装包：[release/Shanzai-2.4-vc16.apk](release/Shanzai-2.4-vc16.apk)（123,711 字节，SHA-256 `b7ebb1ee27582f40f5034500df91e1ff49d302efe5ec1a4023cebda5b9af8db4`）。
+
+- 同为 GitHub Release [v2.4-vc16](../../releases/tag/v2.4-vc16) 的附件，可直接下载
+- 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
+- 因签名证书变更，覆盖安装旧版前请先卸载一次
+
 ## 目录结构
 
 ```text
@@ -23,6 +31,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 ├── app/                            当前源码（2.4 / versionCode 16）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
+├── release/                        正式安装包（2.4 / vc16）
 ├── verify/                         模拟器验证截图
 ├── docs/
 │   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
@@ -68,5 +77,6 @@ bash build.sh
 
 ## 说明
 
-- 仓库不包含签名文件与当前版本 APK。
+- 仓库只保留 `release/` 下的终版 APK，其余 `*.apk` 构建产物不入库。
+- 签名文件（`shanzai.jks`、`.shanzai_pass`）不入库，仓库内 APK 由该证书签名，无法在本地复现同一签名。
 - `docs/snapshots/Shanzai-2.4-vc7.zip` 是历史完整包，内部保留当时构建的 APK，仅作归档。
