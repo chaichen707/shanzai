@@ -323,6 +323,7 @@ public class MainActivity extends Activity {
         volatile int generation;
         volatile boolean aborted;
         volatile boolean releaseRetryDone;
+        int connFailCount;                 // 连续失败计数：到 3 提示开镜像（Issue #18），不持久化
         int chunks() { return pos.length; }
         long start(int i) { return i * size / pos.length; }
         long end(int i) { return i == pos.length - 1 ? size - 1 : (i + 1) * size / pos.length - 1; }
@@ -375,7 +376,10 @@ public class MainActivity extends Activity {
         loadSubscriptions();
         rebuildSubscriptions();
         // 仅在首次创建时处理启动分享；Activity 重建时 getIntent() 仍是旧分享，不能重复触发
-        if (savedInstanceState == null) handleShareIntent(getIntent());
+        if (savedInstanceState == null) {
+            appendLog("闪载 " + currentVersionName() + " (versionCode " + currentVersionCode() + ") 启动");   // Issue #19：跨版本会话可分段
+            handleShareIntent(getIntent());
+        }
         if (loadSession() && hasUnfinished()) {
             setStatus("检测到未完成的下载任务，点「继续」接着下");
         }
@@ -2217,10 +2221,31 @@ public class MainActivity extends Activity {
             out.write((name + "\t" + size + "\t" + System.currentTimeMillis() + "\t" + url + "\n")
                     .getBytes("UTF-8"));
             out.close();
+            trimHistory();   // Issue #15：超过 256KB 只留最近 200 条
         } catch (Exception ignored) {}
         ui.post(new Runnable() {
             @Override public void run() { loadHistory(); }
         });
+    }
+
+    /** 下载历史超 256KB 时裁剪到最近 200 条（Issue #15） */
+    private void trimHistory() {
+        try {
+            File f = historyFile();
+            if (f.length() <= 256 * 1024) return;
+            BufferedReader r = new BufferedReader(new FileReader(f));
+            List<String> lines = new ArrayList<>();
+            String line;
+            while ((line = r.readLine()) != null) if (!line.isEmpty()) lines.add(line);
+            r.close();
+            int from = Math.max(0, lines.size() - 200);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < lines.size(); i++) sb.append(lines.get(i)).append('\n');
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.close();
+            appendLog("下载历史已裁剪，保留最近 200 条");
+        } catch (Exception ignored) {}
     }
 
     private void clearHistory() {
@@ -2805,10 +2830,25 @@ public class MainActivity extends Activity {
         runSession();
     }
 
+    /** 锁屏冻结下载线程的一次性提示（配合 DownloadService 的 WakeLock，Issue #16） */
+    private void maybeBatteryHint() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (!pm.isIgnoringBatteryOptimizations(getPackageName())
+                        && !prefs().getBoolean("battery_hint_shown", false)) {
+                    prefs().edit().putBoolean("battery_hint_shown", true).apply();
+                    appendLog("提示：锁屏后系统可能冻结下载线程，建议在系统设置中允许闪载后台运行/关闭电池优化");
+                    toast("提示：建议允许闪载后台运行，避免锁屏后下载被冻结");
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void doPause() {
-        if (!downloading) return;
+        if (!downloading || paused) return;   // Issue #17：连点去重
         paused = true;
-        appendLog("正在暂停…");
+        appendLog("已标记暂停：等待当前连接超时后停止（最多约 20 秒）");
     }
 
     private void doResume() {
@@ -2881,6 +2921,7 @@ public class MainActivity extends Activity {
         progressBar.setProgress(totalBytes > 0 ? (int) Math.min(1000, done * 1000 / totalBytes) : 0);
         progressPct.setText(totalBytes > 0 ? String.format(Locale.ROOT, "%.0f%%", done * 100.0 / totalBytes) : "0%");
         startDlService();
+        maybeBatteryHint();   // Issue #16：一次性提示休眠冻结风险
         ui.post(new Runnable() {
             @Override public void run() { refreshControls(); }
         });
@@ -2903,7 +2944,13 @@ public class MainActivity extends Activity {
                 if (speed > 0 && totalBytes > d) {
                     eta = "  剩余约" + fmtDuration((long) ((totalBytes - d) / speed));
                 }
-                String s = currentFile + "  " + pct + "  " + human((long) speed) + "/s" + eta;
+                String s;
+                if (paused) {
+                    // Issue #17：暂停标记后 UI 明确"在等连接超时"，不再重复进度
+                    s = "已标记暂停：等待当前连接超时后停止（最多约 20 秒）";
+                } else {
+                    s = currentFile + "  " + pct + "  " + human((long) speed) + "/s" + eta;
+                }
                 progressPct.setText(totalBytes > 0 ? pct : "—");
                 statusText.setText(s);
                 if (totalBytes > 0) {
@@ -3276,13 +3323,12 @@ public class MainActivity extends Activity {
 
     /** 把解析结果应用到任务：真实 URL、真实文件名、大小 */
     private void applyResolvedAsset(Task t, ReleaseLink rl, ReleaseAsset a) {
-        if (a.name != null && !a.name.isEmpty() && !a.name.equals(t.name)) {
-            t.name = sanitizeName(a.name);
-        }
+        boolean renamed = a.name != null && !a.name.isEmpty() && !a.name.equals(t.name);
+        if (renamed) t.name = sanitizeName(a.name);
         t.url = a.url;
         if (a.size > 0 && t.size <= 0) t.size = a.size;
         t.releaseRetryDone = true;
-        appendLog("已将 " + rl.requestedName + " 自动匹配为 " + a.name);
+        if (renamed) appendLog("已将 " + rl.requestedName + " 自动匹配为 " + a.name);   // Issue #19：同名不刷日志
     }
 
     // ---------------- 下载引擎 ----------------
@@ -3294,7 +3340,9 @@ public class MainActivity extends Activity {
 
     /** 404/403 等不可恢复错误：立即失败，不重试 */
     private static class FatalHttpException extends IOException {
-        FatalHttpException(String m) { super(m); }
+        final int httpCode;   // 0=未携带；403/410 时触发切源/清缓存恢复路径（Issue #1 #9）
+        FatalHttpException(String m) { super(m); httpCode = 0; }
+        FatalHttpException(String m, int code) { super(m); httpCode = code; }
     }
 
     /** 重试次数用尽或数据不完整：明确失败，原因上报界面与通知 */
@@ -3305,10 +3353,10 @@ public class MainActivity extends Activity {
 
     private static void checkFatalHttp(int code) throws FatalHttpException {
         if (code == 404 || code == 410) {
-            throw new FatalHttpException("文件不存在（HTTP " + code + "）：链接可能已失效，请改用 Release 页面链接解析后选择文件");
+            throw new FatalHttpException("文件不存在（HTTP " + code + "）：链接可能已失效，请改用 Release 页面链接解析后选择文件", code);
         }
         if (code == 401 || code == 403) {
-            throw new FatalHttpException("服务器拒绝访问（HTTP " + code + "）：需要登录或链接已过期");
+            throw new FatalHttpException("服务器拒绝访问（HTTP " + code + "）：需要登录或链接已过期", code);
         }
     }
 
@@ -3600,16 +3648,43 @@ public class MainActivity extends Activity {
                 }
                 return;
             } catch (FatalHttpException e) {
+                // Issue #9：镜像中途 403/410 未必是死链（签名过期/限流），先切直连再判 Fatal
+                if (e.httpCode == 403 || e.httpCode == 410) {
+                    if (!switched && !url.equals(directUrl)) {
+                        url = directUrl;
+                        switched = true;
+                        retry = 0;
+                        t.finalUrl = "";
+                        t.etag = "";
+                        t.lastModified = "";
+                        appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，切换直连: " + t.name);
+                        continue;
+                    }
+                }
                 throw e;
             } catch (Exception e) {
                 if (isChunkStopped(t, gen)) return;
                 retry++;
+                t.connFailCount++;
+                if (t.connFailCount == 3 && !sessionMirrorOn) {
+                    appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
+                }
                 if (!switched && retry >= 2 && !url.equals(directUrl)) {
                     url = directUrl;
                     switched = true;
                     retry = 0;
                     t.finalUrl = "";
+                    t.etag = "";
+                    t.lastModified = "";
                     appendLog("单流切换直连: " + t.name);
+                    continue;
+                }
+                if (retry <= MAX_RETRY && (e.getMessage() != null)
+                        && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))
+                        && t.finalUrl != null && !t.finalUrl.isEmpty()) {
+                    // Issue #1：CDN 签名 URL 过期——清缓存重走原始 URL，重试计数照常递增防死循环
+                    t.finalUrl = "";
+                    appendLog("缓存地址失效(HTTP 403/410)，清空缓存重试(" + retry + "/" + MAX_RETRY + "): " + t.name);
                     continue;
                 }
                 if (retry > MAX_RETRY) {
@@ -3687,16 +3762,44 @@ public class MainActivity extends Activity {
                 } catch (NoRangeException e) {
                     throw e;
                 } catch (FatalHttpException e) {
+                    // Issue #9：镜像中途 403/410 先切直连（含 validator 清理，防止 If-Range 误降级）
+                    if (e.httpCode == 403 || e.httpCode == 410) {
+                        if (!switched && !url.equals(directUrl)) {
+                            url = directUrl;
+                            switched = true;
+                            retry = 0;
+                            t.finalUrl = "";
+                            t.etag = "";
+                            t.lastModified = "";
+                            appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，分块切换直连: " + t.name + " 块" + (idx + 1));
+                            continue;
+                        }
+                    }
                     throw e;
                 } catch (Exception e) {
                     if (isChunkStopped(t, gen)) return;
                     retry++;
+                    t.connFailCount++;
+                    if (t.connFailCount == 3 && !sessionMirrorOn) {
+                        appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
+                    }
                     if (!switched && retry >= 2 && !url.equals(directUrl)) {
                         url = directUrl;
                         switched = true;
                         retry = 0;
                         t.finalUrl = "";
+                        t.etag = "";
+                        t.lastModified = "";
                         appendLog("分块切换直连: " + t.name + " 块" + (idx + 1));
+                        continue;
+                    }
+                    if (retry <= MAX_RETRY && (e.getMessage() != null)
+                            && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))
+                            && t.finalUrl != null && !t.finalUrl.isEmpty()) {
+                        // Issue #1：CDN 签名 URL 过期——清缓存重走原始 URL
+                        t.finalUrl = "";
+                        appendLog("缓存地址失效(HTTP 403/410)，清空缓存重试(" + retry + "/" + MAX_RETRY + "): "
+                                + t.name + " 块" + (idx + 1));
                         continue;
                     }
                     if (retry > MAX_RETRY) {
@@ -3984,7 +4087,12 @@ public class MainActivity extends Activity {
                     final int cur = currentVersionCode();
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            if (isFinishing() || isDestroyed()) return;
+                            manualCheckActive = false;   // Issue #14：先复位，Activity 销毁提前 return 也不卡死标志
+                            if (isFinishing() || isDestroyed()) {
+                                updateCheckFailed = false;
+                                lastCheckFailTime = 0L;
+                                return;
+                            }
                             updateCheckFailed = false;
                             lastCheckFailTime = 0L;
                             if (info.versionCode <= cur) {
@@ -4099,7 +4207,20 @@ public class MainActivity extends Activity {
                     pendingUpdateTag = null;
                 }
             } else {
-                updateSkip("有未完成的其他下载任务，跳过本次自动更新");
+                // Issue #20：旧版本更新包卡住会挡住新版本，给出可操作的出路
+                String stuck = "";
+                int stuckVc = -1;
+                for (Task t : tasks) {
+                    if (t.status == 1 || t.status == 3) continue;
+                    if (t.name == null || t.name.equals(info.assetName)) continue;
+                    int v = parseVc(t.name);
+                    if (v > 0 && v < info.versionCode) { stuck = t.name; stuckVc = v; break; }
+                }
+                if (stuckVc > 0) {
+                    updateSkip("旧版本更新任务「" + stuck + "」未完成且已挡住新版本下载 —— 点「取消」清掉它，再点 ↻ 重新检查");
+                } else {
+                    updateSkip("有未完成的其他下载任务，跳过本次自动更新 —— 可先取消或继续旧任务");
+                }
             }
             return;
         }
@@ -4152,13 +4273,15 @@ public class MainActivity extends Activity {
         lastPublishedName = prefs().getString("update_ready_name", "");
         String uriS = prefs().getString("update_ready_uri", "");
         if (!uriS.isEmpty()) {
+            android.os.ParcelFileDescriptor pfd = null;
             try {
                 Uri u = Uri.parse(uriS);
-                if (getContentResolver().openFileDescriptor(u, "r") != null) {
-                    lastPublishedUri = u;
-                    return true;
-                }
-            } catch (Exception ignored) {}
+                pfd = getContentResolver().openFileDescriptor(u, "r");
+                if (pfd != null) { lastPublishedUri = u; return true; }
+            } catch (Exception ignored) {
+            } finally {
+                try { if (pfd != null) pfd.close(); } catch (Exception ignored) {}
+            }
         }
         String fileS = prefs().getString("update_ready_file", "");
         if (!fileS.isEmpty()) {
@@ -5004,7 +5127,7 @@ public class MainActivity extends Activity {
             if (wantSha != null && !wantSha.isEmpty()) {
                 String gotSha = sha256File(tmp);
                 if (!wantSha.equalsIgnoreCase(gotSha)) {
-                    throw new IOException("自动更新安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + gotSha);
+                    throw new UpdateVerifyException("自动更新安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + gotSha);   // Issue #11：digest 不匹配重试无用，作废并记 bad_asset
                 }
                 appendLog("自动更新：安装包 SHA-256 校验通过");
             } else {

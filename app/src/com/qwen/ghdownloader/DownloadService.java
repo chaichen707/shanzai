@@ -16,10 +16,20 @@ public class DownloadService extends Service {
     public static final String CHANNEL_ID = "shanzai_dl";
     public static final int NOTIFY_ID = 1;
 
+    private android.os.PowerManager.WakeLock wakeLock;   // Issue #16：下载期间持锁防系统冻结
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannel();
         startForeground(NOTIFY_ID, build(this, "准备下载…", 0, 0, true));
+        try {
+            if (wakeLock == null) {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "shanzai:download");
+                wakeLock.setReferenceCounted(false);
+            }
+            wakeLock.acquire();
+        } catch (Exception ignored) {}
         return START_NOT_STICKY;
     }
 
@@ -72,6 +82,8 @@ public class DownloadService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+        wakeLock = null;
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {

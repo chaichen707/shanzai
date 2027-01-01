@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：2.9.9（versionCode 30）
+- 当前版本：3.0（versionCode 31）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -25,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-2.9.9-vc30.apk](release/Shanzai-2.9.9-vc30.apk)（152,464 字节，SHA-256 见 Release 说明）。
+最新安装包：[release/Shanzai-3.0-vc31.apk](release/Shanzai-3.0-vc31.apk)（152,464 字节，SHA-256 见 Release 说明）。
 
-- 同为 GitHub Release [v2.9.9-vc30](../../releases/tag/v2.9.9-vc30) 的附件，可直接下载
+- 同为 GitHub Release [v3.0-vc31](../../releases/tag/v3.0-vc31) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -57,10 +57,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（2.9.9 / versionCode 30）
+├── app/                            当前源码（3.0 / versionCode 31）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（2.9.9 / vc30）
+├── release/                        正式安装包（3.0 / vc31）
 ├── verify/                         模拟器验证截图
 ├── docs/
 │   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
@@ -88,6 +88,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 3.0 | 31 | 12 项遗留缺陷修复：403/410 恢复路径、WakeLock 保活、暂停感知、SHA 作废、fd 泄漏等 |
 | 2.9.9 | 30 | 移除 ≡ 菜单按钮，边缘侧滑为抽屉唯一入口 |
 | 2.9.8 | 29 | 订阅式常驻更新（MAA / 终末地）：GitHub/直链订阅、基线比对、自动下载+通知 |
 | 2.9.7 | 28 | 抽屉边缘滑动手势（左缘右滑开 / 遮罩左滑关，跟手） |
