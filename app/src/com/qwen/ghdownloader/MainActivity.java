@@ -31,6 +31,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
+import android.text.SpannableString;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -203,8 +204,66 @@ public class MainActivity extends Activity {
 
     private static final int BLUE = Color.parseColor("#1E88E5");
     private static final int DARK_BLUE = Color.parseColor("#1565C0");
-    private static final int TEXT_MAIN = Color.parseColor("#263238");
-    private static final int TEXT_SUB = Color.parseColor("#78909C");
+    // 深浅双主题色板：buildUi 开头按系统夜间模式解析（resolveThemeColors），深浅切换走 Activity 重建
+    private int TEXT_MAIN;
+    private int TEXT_SUB;
+    private int COL_BG;
+    private int COL_CARD;
+    private int COL_INPUT_BG, COL_INPUT_STROKE;
+    private int COL_LOG_BG, COL_LOG_TEXT;
+    private int COL_CHECK_TEXT, COL_HINT;
+    private int COL_BTN2_BG, COL_BTN2_PRESSED, COL_ACCENT;
+    private int COL_DANGER_TEXT, COL_DANGER_BG, COL_DANGER_PRESSED;
+
+    /** 按系统夜间模式取色：浅色保持原配色，深色用低亮度蓝灰板 */
+    private void resolveThemeColors() {
+        boolean dark = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        if (dark) {
+            TEXT_MAIN = Color.parseColor("#E1E7EE");
+            TEXT_SUB = Color.parseColor("#8FA1B3");
+            COL_BG = Color.parseColor("#0F141A");
+            COL_CARD = Color.parseColor("#1A2129");
+            COL_INPUT_BG = Color.parseColor("#232B34");
+            COL_INPUT_STROKE = Color.parseColor("#2E3A46");
+            COL_LOG_BG = Color.parseColor("#10161C");
+            COL_LOG_TEXT = Color.parseColor("#8FA1B3");
+            COL_CHECK_TEXT = Color.parseColor("#C3CFDB");
+            COL_HINT = Color.parseColor("#6B7B8C");
+            COL_BTN2_BG = Color.parseColor("#1E2A38");
+            COL_BTN2_PRESSED = Color.parseColor("#2A3A4C");
+            COL_ACCENT = Color.parseColor("#64B5F6");
+            COL_DANGER_TEXT = Color.parseColor("#EF9A9A");
+            COL_DANGER_BG = Color.parseColor("#3A2224");
+            COL_DANGER_PRESSED = Color.parseColor("#4A2A2C");
+        } else {
+            TEXT_MAIN = Color.parseColor("#263238");
+            TEXT_SUB = Color.parseColor("#78909C");
+            COL_BG = Color.parseColor("#F2F4F8");
+            COL_CARD = Color.WHITE;
+            COL_INPUT_BG = Color.parseColor("#F5F7FA");
+            COL_INPUT_STROKE = Color.parseColor("#E3E8F0");
+            COL_LOG_BG = Color.parseColor("#F7F9FC");
+            COL_LOG_TEXT = Color.parseColor("#607D8B");
+            COL_CHECK_TEXT = COL_CHECK_TEXT;
+            COL_HINT = Color.parseColor("#9AA7B5");
+            COL_BTN2_BG = Color.parseColor("#E8F1FD");
+            COL_BTN2_PRESSED = Color.parseColor("#CFE2F9");
+            COL_ACCENT = DARK_BLUE;
+            COL_DANGER_TEXT = Color.parseColor("#C62828");
+            COL_DANGER_BG = Color.parseColor("#FDECEA");
+            COL_DANGER_PRESSED = Color.parseColor("#F6C9C9");
+        }
+    }
+
+    /** 按钮按压态：按下换深一档底色，无立体阴影 */
+    private android.graphics.drawable.StateListDrawable pressable(GradientDrawable normal, GradientDrawable pressed) {
+        android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        s.addState(new int[]{}, normal);
+        return s;
+    }
 
     private static final AtomicLong CANDIDATE_SEQ = new AtomicLong(0);
 
@@ -847,7 +906,7 @@ public class MainActivity extends Activity {
     private LinearLayout newCard(String sectionTitle) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundRect(Color.WHITE, 18));
+        card.setBackground(roundRect(COL_CARD, 18));
         card.setElevation(dp(2));
         card.setPadding(dp(16), dp(14), dp(16), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -882,7 +941,8 @@ public class MainActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setTextSize(15);
         b.setTypeface(null, Typeface.BOLD);
-        b.setBackground(gradient(BLUE, DARK_BLUE, 26));
+        b.setBackground(pressable(gradient(BLUE, DARK_BLUE, 26),
+                gradient(DARK_BLUE, Color.parseColor("#0D47A1"), 26)));
         b.setStateListAnimator(null);
         b.setAllCaps(false);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -892,21 +952,30 @@ public class MainActivity extends Activity {
     private Button plainButton(String text) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextColor(DARK_BLUE);
+        b.setTextColor(COL_ACCENT);
         b.setTextSize(13);
-        b.setBackground(roundRect(Color.parseColor("#E8F1FD"), 26));
+        b.setBackground(pressable(roundRect(COL_BTN2_BG, 26), roundRect(COL_BTN2_PRESSED, 26)));
         b.setStateListAnimator(null);
         b.setAllCaps(false);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         return b;
     }
 
+    /** 危险按钮：红字浅红底，与普通次按钮区分层级 */
+    private Button dangerButton(String text) {
+        Button b = plainButton(text);
+        b.setTextColor(COL_DANGER_TEXT);
+        b.setBackground(pressable(roundRect(COL_DANGER_BG, 26), roundRect(COL_DANGER_PRESSED, 26)));
+        return b;
+    }
+
     private void buildUi() {
+        resolveThemeColors();
         // ---------- 主内容（下层） ----------
         LinearLayout mainRoot = new LinearLayout(this);
         mainRoot.setOrientation(LinearLayout.VERTICAL);
         mainRoot.setPadding(dp(14), dp(12), dp(14), dp(24));
-        mainRoot.setBackgroundColor(Color.parseColor("#F2F4F8"));
+        mainRoot.setBackgroundColor(COL_BG);
 
         // 紧凑头部：菜单按钮 + 标题
         LinearLayout header = new LinearLayout(this);
@@ -956,8 +1025,8 @@ public class MainActivity extends Activity {
         urlInput.setSingleLine(false);
         urlInput.setMaxLines(3);
         urlInput.setTextColor(TEXT_MAIN);
-        urlInput.setHintTextColor(Color.parseColor("#9AA7B5"));
-        urlInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 12));
+        urlInput.setHintTextColor(COL_HINT);
+        urlInput.setBackground(roundRectStroke(COL_INPUT_BG, COL_INPUT_STROKE, 12));
         urlInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         card1.addView(urlInput);
 
@@ -1020,13 +1089,13 @@ public class MainActivity extends Activity {
         progressPct.setText("0%");
         progressPct.setTextSize(44);
         progressPct.setTypeface(null, Typeface.BOLD);
-        progressPct.setTextColor(BLUE);
+        progressPct.setTextColor(COL_ACCENT);
         card3.addView(progressPct);
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(1000);
         progressBar.setProgressTintList(ColorStateList.valueOf(BLUE));
-        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#E3E8F0")));
+        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(COL_INPUT_STROKE));
         progressBar.setPadding(0, dp(8), 0, 0);
         card3.addView(progressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1034,7 +1103,7 @@ public class MainActivity extends Activity {
         statusText = new TextView(this);
         statusText.setText("就绪");
         statusText.setTextSize(13);
-        statusText.setTextColor(DARK_BLUE);
+        statusText.setTextColor(COL_ACCENT);
         statusText.setPadding(0, dp(6), 0, 0);
         card3.addView(statusText);
 
@@ -1055,7 +1124,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         pslp.leftMargin = dp(6);
         row3.addView(pauseBtn, pslp);
-        cancelBtn = plainButton("取消");
+        cancelBtn = dangerButton("取消");
         cancelBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doCancel(); }
         });
@@ -1077,8 +1146,8 @@ public class MainActivity extends Activity {
 
         logText = new TextView(this);
         logText.setTextSize(11);
-        logText.setTextColor(Color.parseColor("#607D8B"));
-        logText.setBackground(roundRect(Color.parseColor("#F7F9FC"), 10));
+        logText.setTextColor(COL_LOG_TEXT);
+        logText.setBackground(roundRect(COL_LOG_BG, 10));
         logText.setPadding(dp(10), dp(8), dp(10), dp(8));
         logText.setTextIsSelectable(true);
         logText.setMaxHeight(dp(96));
@@ -1151,7 +1220,7 @@ public class MainActivity extends Activity {
         dClose.setTextSize(16);
         dClose.setGravity(Gravity.CENTER);
         dClose.setTextColor(TEXT_SUB);
-        dClose.setBackground(roundRect(Color.parseColor("#F0F3F7"), 12));
+        dClose.setBackground(roundRect(COL_BTN2_BG, 12));
         dClose.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { closeDrawer(); }
         });
@@ -1193,19 +1262,19 @@ public class MainActivity extends Activity {
         wifiCheck = new CheckBox(this);
         wifiCheck.setText("仅 WiFi 下载");
         wifiCheck.setTextSize(12);
-        wifiCheck.setTextColor(Color.parseColor("#37474F"));
+        wifiCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(wifiCheck);
 
         mirrorCheck = new CheckBox(this);
         mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
         mirrorCheck.setTextSize(12);
-        mirrorCheck.setTextColor(Color.parseColor("#37474F"));
+        mirrorCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(mirrorCheck);
         mirrorInput = new EditText(this);
         mirrorInput.setText("https://ghfast.top/");
         mirrorInput.setTextSize(12);
         mirrorInput.setSingleLine(true);
-        mirrorInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 10));
+        mirrorInput.setBackground(roundRectStroke(COL_INPUT_BG, COL_INPUT_STROKE, 10));
         mirrorInput.setPadding(dp(10), dp(8), dp(10), dp(8));
         mirrorInput.setVisibility(View.GONE);
         dCard1.addView(mirrorInput);
@@ -1242,7 +1311,7 @@ public class MainActivity extends Activity {
         floatBallCheck = new CheckBox(this);
         floatBallCheck.setText("悬浮球入口（其他应用上方的小球，点一下回到闪载）");
         floatBallCheck.setTextSize(12);
-        floatBallCheck.setTextColor(Color.parseColor("#37474F"));
+        floatBallCheck.setTextColor(COL_CHECK_TEXT);
         floatBallCheck.setPadding(0, dp(6), 0, 0);
         floatBallCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleFloatBall(floatBallCheck.isChecked()); }
@@ -1252,7 +1321,7 @@ public class MainActivity extends Activity {
         notifyEntryCheck = new CheckBox(this);
         notifyEntryCheck.setText("通知栏常驻入口（下拉通知点一下进入闪载）");
         notifyEntryCheck.setTextSize(12);
-        notifyEntryCheck.setTextColor(Color.parseColor("#37474F"));
+        notifyEntryCheck.setTextColor(COL_CHECK_TEXT);
         notifyEntryCheck.setPadding(0, dp(6), 0, 0);
         notifyEntryCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleNotifyEntry(notifyEntryCheck.isChecked()); }
@@ -1265,7 +1334,7 @@ public class MainActivity extends Activity {
         historyList = new LinearLayout(this);
         historyList.setOrientation(LinearLayout.VERTICAL);
         dCard3.addView(historyList);
-        clearHistoryBtn = plainButton("清空历史");
+        clearHistoryBtn = dangerButton("清空历史");
         clearHistoryBtn.setTextSize(12);
         clearHistoryBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { clearHistory(); }
@@ -1289,7 +1358,7 @@ public class MainActivity extends Activity {
         autoUpdateCheck = new CheckBox(this);
         autoUpdateCheck.setText("每次启动自动检查并下载新版本（GitHub 仓库最新 Release 的 APK）");
         autoUpdateCheck.setTextSize(12);
-        autoUpdateCheck.setTextColor(Color.parseColor("#37474F"));
+        autoUpdateCheck.setTextColor(COL_CHECK_TEXT);
         autoUpdateCheck.setPadding(0, dp(6), 0, 0);
         autoUpdateCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -2349,14 +2418,31 @@ public class MainActivity extends Activity {
         found.put(url, new Candidate(url, name != null ? name : nameFromUrl(url), -1));
     }
 
+    /** 候选行文本：文件名 + 大小 + 扩展名徽标（徽标带底色，一眼分清类型） */
+    private CharSequence candidateLabel(Candidate c) {
+        String name = c.name == null ? "" : c.name;
+        String size = c.size > 0 ? "  " + human(c.size) : "";
+        int dot = name.lastIndexOf('.');
+        String ext = (dot > 0 && name.length() - dot > 1 && name.length() - dot <= 6)
+                ? name.substring(dot + 1).toUpperCase(Locale.ROOT) : "";
+        SpannableString sp = new SpannableString(name + size + (ext.isEmpty() ? "" : "  " + ext));
+        if (!ext.isEmpty()) {
+            int st = (name + size + "  ").length();
+            sp.setSpan(new android.text.style.BackgroundColorSpan(COL_BTN2_BG), st, sp.length(),
+                    SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sp.setSpan(new android.text.style.ForegroundColorSpan(COL_ACCENT), st, sp.length(),
+                    SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return sp;
+    }
+
     private void showCandidates() {
         resultList.removeAllViews();
         checkBoxes.clear();
         for (int i = 0; i < candidates.size(); i++) {
             Candidate c = candidates.get(i);
             CheckBox cb = new CheckBox(this);
-            String size = c.size > 0 ? "  (" + human(c.size) + ")" : "";
-            cb.setText(c.name + size);
+            cb.setText(candidateLabel(c));
             cb.setTextSize(13);
             cb.setTextColor(TEXT_MAIN);
             cb.setSingleLine(true);
