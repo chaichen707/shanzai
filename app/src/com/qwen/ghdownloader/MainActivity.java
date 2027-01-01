@@ -120,6 +120,35 @@ public class MainActivity extends Activity {
     private boolean edgeCandidate = false;     // 本次触摸起始点在左边缘，可能是打开手势
     private float dragStartX, dragStartY;
 
+    // ---------------- 订阅式常驻更新（MAA / 终末地） ----------------
+    private final List<Subscription> subscriptions = new ArrayList<>();
+    private ExecutorService subPool;               // 订阅专用小队列，与手动下载会话隔离
+    private long lastSubCheckTime = 0L;            // onResume 节流：10 分钟内不重复
+    private LinearLayout subListContainer;
+    private TextView subLastDownloadText;
+    private static final int NOTIFY_SUB_DONE = 5;
+
+    /** 订阅项：链接 + 基线（tag/资产/ETag/Last-Modified/长度/SHA-256/本地路径）+ 状态 */
+    private static class Subscription {
+        long id;
+        String name;
+        String url = "";
+        boolean enabled = true;
+        boolean wifiOnly = false;
+        boolean autoDownload = true;
+        String matchRules = "";            // 逗号分隔关键词；空 = 默认 win-x64,zip
+        String assetName = "", assetUrl = "", tag = "";
+        String etag = "", lastModified = "";
+        long length = -1;
+        String sha256 = "";                // 本地已保存文件的 SHA-256
+        String localPath = "";             // content:// uri 或文件路径
+        String lastDownloadName = "", lastDownloadPath = "";
+        long lastCheck = 0;
+        String state = "未配置";
+        String error = "";
+        volatile boolean busy = false;     // 同一订阅同时只跑一个检查/下载
+    }
+
     private final List<Candidate> candidates = new ArrayList<>();
     private final List<CheckBox> checkBoxes = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -343,6 +372,8 @@ public class MainActivity extends Activity {
         buildUi();
         setContentView(rootFrame);
         loadHistory();
+        loadSubscriptions();
+        rebuildSubscriptions();
         // 仅在首次创建时处理启动分享；Activity 重建时 getIntent() 仍是旧分享，不能重复触发
         if (savedInstanceState == null) handleShareIntent(getIntent());
         if (loadSession() && hasUnfinished()) {
@@ -355,6 +386,9 @@ public class MainActivity extends Activity {
             ui.postDelayed(new Runnable() {
                 @Override public void run() { autoCheckUpdate(); }
             }, 1200L);
+            ui.postDelayed(new Runnable() {
+                @Override public void run() { runSubscriptionChecks(false); }
+            }, 2500L);
         }
         if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29) {
             if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -1410,6 +1444,36 @@ public class MainActivity extends Activity {
         dCard2.addView(notifyEntryCheck);
         drawerRoot.addView(dCard2);
 
+        // 分组 2.5：自动更新订阅（MAA / 终末地）
+        LinearLayout dCardSub = newCard("自动更新订阅（MAA / 终末地）");
+        subListContainer = new LinearLayout(this);
+        subListContainer.setOrientation(LinearLayout.VERTICAL);
+        dCardSub.addView(subListContainer);
+        LinearLayout subBtnRow = new LinearLayout(this);
+        subBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        subBtnRow.setPadding(0, dp(6), 0, 0);
+        Button subAddBtn = plainButton("添加订阅");
+        subAddBtn.setTextSize(12);
+        subAddBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showSubDialog(null); }
+        });
+        subBtnRow.addView(subAddBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button subCheckBtn = plainButton("立即检查");
+        subCheckBtn.setTextSize(12);
+        subCheckBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { runSubscriptionChecks(true); }
+        });
+        LinearLayout.LayoutParams scblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        scblp.leftMargin = dp(6);
+        subBtnRow.addView(subCheckBtn, scblp);
+        dCardSub.addView(subBtnRow);
+        subLastDownloadText = new TextView(this);
+        subLastDownloadText.setTextSize(11);
+        subLastDownloadText.setTextColor(TEXT_SUB);
+        subLastDownloadText.setPadding(0, dp(6), 0, 0);
+        dCardSub.addView(subLastDownloadText);
+        drawerRoot.addView(dCardSub);
+
         // 分组 3：下载历史（抽屉内可滚动）
         LinearLayout dCard3 = newCard("下载历史");
         historyList = new LinearLayout(this);
@@ -1729,6 +1793,8 @@ public class MainActivity extends Activity {
         activityResumed = true;
         clipboardReadForResume = false;
         FloatBallService.setAppForeground(true);
+        // 订阅式常驻检查：回前台距上次检查超过 10 分钟才跑（runSubscriptionChecks 内部再节流）
+        runSubscriptionChecks(false);
         // 上次自动检查失败：回到前台且超过 60 秒时重试一次，不再静默失败
         if (updateCheckFailed && !updateChecking && !downloading
                 && prefs().getBoolean("auto_update", true)
@@ -4232,6 +4298,617 @@ public class MainActivity extends Activity {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NOTIFY_UPDATE_READY);
         } catch (Exception ignored) {}
+    }
+
+    // ---------------- 订阅式常驻更新（MAA / 终末地） ----------------
+
+    private File subFile() { return new File(getFilesDir(), "auto_update_subscriptions.json"); }
+
+    private Subscription newSub(String name) {
+        Subscription s = new Subscription();
+        s.id = prefs().getLong("sub_next_id", 1L);
+        prefs().edit().putLong("sub_next_id", s.id + 1L).apply();
+        s.name = name;
+        return s;
+    }
+
+    private void loadSubscriptions() {
+        subscriptions.clear();
+        try {
+            File f = subFile();
+            if (!f.exists()) {
+                subscriptions.add(newSub("MAA"));
+                subscriptions.add(newSub("终末地MAA"));
+                saveSubscriptions();
+                return;
+            }
+            BufferedReader r = new BufferedReader(new FileReader(f));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            r.close();
+            JSONArray arr = new JSONArray(sb.toString());
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                Subscription s = new Subscription();
+                s.id = o.optLong("id", 0);
+                s.name = o.optString("name", "订阅");
+                s.url = o.optString("url", "");
+                s.enabled = o.optBoolean("enabled", true);
+                s.wifiOnly = o.optBoolean("wifiOnly", false);
+                s.autoDownload = o.optBoolean("autoDownload", true);
+                s.matchRules = o.optString("matchRules", "");
+                s.assetName = o.optString("assetName", "");
+                s.assetUrl = o.optString("assetUrl", "");
+                s.tag = o.optString("tag", "");
+                s.etag = o.optString("etag", "");
+                s.lastModified = o.optString("lastModified", "");
+                s.length = o.optLong("length", -1);
+                s.sha256 = o.optString("sha256", "");
+                s.localPath = o.optString("localPath", "");
+                s.lastDownloadName = o.optString("lastDownloadName", "");
+                s.lastDownloadPath = o.optString("lastDownloadPath", "");
+                s.lastCheck = o.optLong("lastCheck", 0);
+                s.state = o.optString("state", "未配置");
+                s.error = o.optString("error", "");
+                subscriptions.add(s);
+            }
+        } catch (Exception e) {
+            appendLog("订阅配置读取失败，已重置: " + e.getMessage());
+            subscriptions.clear();
+            subscriptions.add(newSub("MAA"));
+            subscriptions.add(newSub("终末地MAA"));
+            saveSubscriptions();
+        }
+    }
+
+    private void saveSubscriptions() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Subscription s : subscriptions) {
+                JSONObject o = new JSONObject();
+                o.put("id", s.id);
+                o.put("name", s.name);
+                o.put("url", s.url);
+                o.put("enabled", s.enabled);
+                o.put("wifiOnly", s.wifiOnly);
+                o.put("autoDownload", s.autoDownload);
+                o.put("matchRules", s.matchRules);
+                o.put("assetName", s.assetName);
+                o.put("assetUrl", s.assetUrl);
+                o.put("tag", s.tag);
+                o.put("etag", s.etag);
+                o.put("lastModified", s.lastModified);
+                o.put("length", s.length);
+                o.put("sha256", s.sha256);
+                o.put("localPath", s.localPath);
+                o.put("lastDownloadName", s.lastDownloadName);
+                o.put("lastDownloadPath", s.lastDownloadPath);
+                o.put("lastCheck", s.lastCheck);
+                o.put("state", s.state);
+                o.put("error", s.error);
+                arr.put(o);
+            }
+            FileOutputStream out = new FileOutputStream(subFile());
+            out.write(arr.toString(2).getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {}
+    }
+
+    private Subscription subById(long id) {
+        for (Subscription s : subscriptions) if (s.id == id) return s;
+        return null;
+    }
+
+    private void setSubState(Subscription s, String state, String error) {
+        s.state = state;
+        s.error = error == null ? "" : error;
+        saveSubscriptions();
+        ui.post(new Runnable() {
+            @Override public void run() { rebuildSubscriptions(); }
+        });
+    }
+
+    private static boolean subDiffers(String a, String b) {
+        return a != null && a.length() > 0 && !a.equals(b);
+    }
+
+    /** 解析订阅链接：GitHub API/latest/tag/download 形态 → ReleaseLink；否则 null（按普通直链处理） */
+    private ReleaseLink parseSubLink(String raw) {
+        try {
+            String u = stripMirrorPrefix(raw.trim().split("[?#]")[0]);
+            Matcher m = Pattern.compile("^https?://api\\.github\\.com/repos/([^/]+)/([^/]+)(?:/releases(?:/tags/([^/?#]+))?)?/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/download/([^/]+)").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, URLDecoder.decode(m.group(3), "UTF-8"));
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), URLDecoder.decode(m.group(4), "UTF-8"));
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases(?:/tag/([^/?#]+))?/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)(?:\\.git)?/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, null);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** 按关键词规则匹配资产（全部包含才算命中）；多个命中取体积唯一最大者；0 命中在 note 里带候选 */
+    private ReleaseAsset matchSubAsset(List<ReleaseAsset> assets, String rules, StringBuilder note) {
+        String kw = rules == null || rules.trim().isEmpty() ? "win-x64,zip" : rules.trim();
+        String[] keys = kw.toLowerCase(Locale.ROOT).split("[,，\\s]+");
+        List<ReleaseAsset> hits = new ArrayList<>();
+        for (ReleaseAsset a : assets) {
+            String an = lower(a.name);
+            boolean all = true;
+            for (String k : keys) {
+                if (!k.isEmpty() && !an.contains(k)) { all = false; break; }
+            }
+            if (all) hits.add(a);
+        }
+        if (hits.isEmpty()) {
+            note.append("未命中规则[").append(kw).append("]，候选：").append(assetNames(assets));
+            return null;
+        }
+        if (hits.size() == 1) return hits.get(0);
+        long max = -1;
+        ReleaseAsset best = null;
+        boolean tie = false;
+        for (ReleaseAsset a : hits) {
+            if (a.size > max) { max = a.size; best = a; tie = false; }
+            else if (a.size == max && max > 0) tie = true;
+        }
+        if (best != null && !tie) {
+            note.append("命中 ").append(hits.size()).append(" 个，已选体积最大的 ").append(best.name);
+            return best;
+        }
+        note.append("命中 ").append(hits.size()).append(" 个且体积相同，已选第一个 ").append(hits.get(0).name);
+        return hits.get(0);
+    }
+
+    /** 调度：manual=true 立即跑全部启用订阅；否则按 10 分钟节流。每订阅独立任务，同订阅互斥 */
+    private void runSubscriptionChecks(final boolean manual) {
+        if (subPool == null) subPool = Executors.newFixedThreadPool(2);
+        long now = System.currentTimeMillis();
+        if (!manual && now - lastSubCheckTime < 10 * 60 * 1000L) return;
+        lastSubCheckTime = now;
+        for (final Subscription s : new ArrayList<>(subscriptions)) {
+            if (!s.enabled || s.busy) continue;
+            if (s.url == null || s.url.trim().isEmpty()) continue;
+            s.busy = true;
+            subPool.submit(new Runnable() {
+                @Override public void run() {
+                    try { checkSubscription(s, manual); }
+                    finally { s.busy = false; }
+                }
+            });
+        }
+    }
+
+    /** 单订阅检查：GitHub Release 走资产匹配，普通直链走探测；基线任一变化判为新版 */
+    private void checkSubscription(Subscription s, boolean manual) {
+        try {
+            setSubState(s, "检查中", "");
+            s.lastCheck = System.currentTimeMillis();
+            String url = s.url.trim();
+            ReleaseLink rl = parseSubLink(url);
+            String newTag = "", newName = "", newUrl = "", newEtag = "", newLm = "";
+            long newLen = -1;
+            StringBuilder note = new StringBuilder();
+            if (rl != null) {
+                String[] tagOut = new String[]{""};
+                List<ReleaseAsset> assets = fetchReleaseAssets(rl, tagOut);
+                newTag = tagOut[0] == null ? "" : tagOut[0];
+                ReleaseAsset a = matchSubAsset(assets, s.matchRules, note);
+                if (a == null) throw new IOException(note.toString());
+                newName = a.name;
+                newUrl = a.url;
+                newLen = a.size;
+            } else {
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    throw new IOException("链接需以 http:// 或 https:// 开头");
+                }
+                SourceInfo si = probe(url);
+                if (si == null) throw new IOException("探测失败（网络不可达或链接无效）");
+                newUrl = si.finalUrl.isEmpty() ? url : si.finalUrl;
+                newEtag = si.etag;
+                newLm = si.lastModified;
+                newLen = si.length;
+                newName = nameFromUrl(newUrl);
+            }
+            appendLog("订阅[" + s.name + "] 检查完成：tag=" + (newTag.isEmpty() ? "-" : newTag)
+                    + "，资产=" + newName + (note.length() > 0 ? "（" + note + "）" : ""));
+
+            boolean hasBaseline = s.assetName != null && !s.assetName.isEmpty();
+            boolean changed = !hasBaseline
+                    || subDiffers(newTag, s.tag) || subDiffers(newName, s.assetName) || subDiffers(newUrl, s.assetUrl)
+                    || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
+                    || (newLen > 0 && s.length > 0 && newLen != s.length);
+            if (!changed) {
+                setSubState(s, "已是最新", "");
+                if (manual) toast("[" + s.name + "] 已是最新");
+                return;
+            }
+            if (!hasBaseline) {
+                // 首次配置：只记录基线；默认自动下载一次（autoDownload）
+                s.assetName = newName; s.assetUrl = newUrl; s.tag = newTag;
+                s.etag = newEtag; s.lastModified = newLm; s.length = newLen;
+            } else {
+                appendLog("订阅[" + s.name + "] 发现新版本："
+                        + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
+            }
+            setSubState(s, "发现新版", "");
+            if (s.wifiOnly && !isWifi()) {
+                setSubState(s, "发现新版（等待WiFi）", "");
+                return;
+            }
+            if (!s.autoDownload && hasBaseline) {
+                appendLog("订阅[" + s.name + "] 未开启自动下载，保持发现新版状态");
+                return;
+            }
+            downloadSubscription(s, manual);
+        } catch (Exception e) {
+            String msg = rootMsg(e);
+            setSubState(s, "失败", msg);
+            appendLog("订阅[" + s.name + "] 检查失败: " + msg);
+            if (manual) toast("[" + s.name + "] 检查失败: " + msg);
+        }
+    }
+
+    /** 订阅下载：独立临时文件 + 单流重试 3 次（首试镜像，重试直连）→ SHA 对比 → 发布到 Download/ShanzaiAutoUpdate/ */
+    private void downloadSubscription(Subscription s, boolean manual) {
+        try {
+            setSubState(s, "下载中", "");
+            String url = s.assetUrl.isEmpty() ? s.url.trim() : s.assetUrl;
+            String mirrorUrl = applyMirror(url, sessionMirrorOn, sessionMirrorPrefix);
+            File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
+            IOException last = null;
+            boolean ok = false;
+            for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                String use = attempt == 0 ? mirrorUrl : url;
+                try {
+                    HttpURLConnection conn = open(use, null, null);
+                    try {
+                        int code = conn.getResponseCode();
+                        if (code != 200) { checkFatalHttp(code); throw new IOException("HTTP " + code); }
+                        InputStream in = conn.getInputStream();
+                        FileOutputStream out = new FileOutputStream(tmp);
+                        byte[] buf = new byte[65536];
+                        int n;
+                        try {
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        } finally {
+                            try { out.close(); } catch (Exception ignored) {}
+                            try { in.close(); } catch (Exception ignored) {}
+                        }
+                        ok = true;
+                    } finally {
+                        conn.disconnect();
+                    }
+                } catch (FatalHttpException e) {
+                    throw e;
+                } catch (IOException e) {
+                    last = e;
+                    appendLog("订阅[" + s.name + "] 下载失败(" + (attempt + 1) + "/2): " + rootMsg(e));
+                }
+            }
+            if (!ok) throw new IOException(last == null ? "下载失败" : rootMsg(last));
+
+            String sha = sha256File(tmp);
+            long len = tmp.length();
+            // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知
+            if (len > 0 && len == s.length && !s.sha256.isEmpty() && s.sha256.equalsIgnoreCase(sha)) {
+                tmp.delete();
+                setSubState(s, "已是最新", "");
+                appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
+                return;
+            }
+            String saved = publishSubFile(tmp, s.assetName);
+            s.lastDownloadName = s.assetName;
+            s.lastDownloadPath = saved;
+            s.localPath = saved;
+            s.sha256 = sha;
+            s.length = len;
+            saveSubscriptions();
+            setSubState(s, "已下载", "");
+            notifySubDone(s.name, s.assetName);
+            appendLog("订阅[" + s.name + "] 新版本已保存到下载目录: " + s.assetName
+                    + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…）");
+            if (manual) toast("[" + s.name + "] 新版本已保存到下载目录");
+        } catch (Exception e) {
+            String msg = rootMsg(e);
+            setSubState(s, "失败", msg);
+            appendLog("订阅[" + s.name + "] 下载失败: " + msg);
+            if (manual) toast("[" + s.name + "] 下载失败: " + msg);
+        }
+    }
+
+    /** 发布到公共下载子目录 Download/ShanzaiAutoUpdate/；返回 content:// uri 或文件路径 */
+    private String publishSubFile(File tmp, String name) throws IOException {
+        String dir = Environment.DIRECTORY_DOWNLOADS + "/ShanzaiAutoUpdate";
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            v.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+            v.put(MediaStore.Downloads.RELATIVE_PATH, dir);
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) throw new IOException("无法在下载目录创建条目");
+            OutputStream out = null;
+            boolean ok = false;
+            try {
+                out = getContentResolver().openOutputStream(uri);
+                if (out == null) throw new IOException("无法打开下载目录输出流");
+                copyAndCount(tmp, out);
+                try { out.flush(); } catch (Exception ignored) {}
+                out.close();
+                out = null;
+                v.clear();
+                v.put(MediaStore.Downloads.IS_PENDING, 0);
+                if (getContentResolver().update(uri, v, null, null) <= 0) throw new IOException("无法提交下载目录条目");
+                ok = true;
+                return uri.toString();
+            } finally {
+                if (out != null) { try { out.close(); } catch (Exception ignored) {} }
+                if (!ok) { try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {} }
+            }
+        }
+        File d = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ShanzaiAutoUpdate");
+        if (!d.exists() && !d.mkdirs()) throw new IOException("无法创建目录: " + d.getName());
+        File dst = new File(d, name);
+        File tmpOut = new File(d, name + ".tmp");
+        FileOutputStream out = new FileOutputStream(tmpOut);
+        try {
+            copyAndCount(tmp, out);
+            try { out.getFD().sync(); } catch (Exception ignored) {}
+        } finally {
+            try { out.close(); } catch (Exception ignored) {}
+        }
+        if (dst.exists() && !dst.delete()) throw new IOException("无法覆盖旧版本: " + dst.getName());
+        if (!tmpOut.renameTo(dst)) throw new IOException("重命名失败: " + dst.getName());
+        return dst.getAbsolutePath();
+    }
+
+    /** 订阅下载完成通知：点击回到应用（侧边栏可见文件路径） */
+    private void notifySubDone(String subName, String fileName) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            String chId = "shanzai_sub";
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(chId, "订阅更新",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 5, open, flags);
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, chId);
+            else { b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT); }
+            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("「" + subName + "」已更新")
+                    .setContentText(fileName + " 已保存到下载目录")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            nm.notify(NOTIFY_SUB_DONE, b.build());
+        } catch (Exception ignored) {}
+    }
+
+    /** 订阅 APK 安装：复用主更新链路的未知来源引导（installUri/installFile 字段） */
+    private void subscribeInstall(Subscription s) {
+        installUri = null;
+        installFile = null;
+        lastPublishedName = s.assetName;
+        String p = s.localPath == null ? "" : s.localPath;
+        if (p.startsWith("content://")) {
+            installUri = Uri.parse(p);
+        } else if (!p.isEmpty()) {
+            File f = new File(p);
+            if (f.exists() && f.length() > 0) installFile = f;
+        }
+        if (installUri == null && installFile == null) {
+            toast("安装包文件不存在，请重新检查订阅");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            showInstallPermissionDialog();
+            return;
+        }
+        launchInstaller();
+    }
+
+    // ---------------- 订阅 UI ----------------
+
+    private void rebuildSubscriptions() {
+        if (subListContainer == null) return;
+        subListContainer.removeAllViews();
+        for (final Subscription s : subscriptions) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setBackground(roundRect(COL_INPUT_BG, 10));
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(6);
+            row.setLayoutParams(rlp);
+
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView nameT = new TextView(this);
+            nameT.setText(s.name);
+            nameT.setTextSize(13);
+            nameT.setTypeface(null, Typeface.BOLD);
+            nameT.setTextColor(TEXT_MAIN);
+            head.addView(nameT, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Switch en = new Switch(this);
+            en.setChecked(s.enabled);
+            en.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                    s.enabled = isChecked;
+                    saveSubscriptions();
+                    appendLog("订阅[" + s.name + "] 已" + (isChecked ? "启用" : "停用"));
+                }
+            });
+            head.addView(en, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(head);
+
+            String info = "状态: " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
+                    + (s.assetName.isEmpty() ? "" : " · " + s.assetName);
+            TextView stateT = new TextView(this);
+            stateT.setText(info);
+            stateT.setTextSize(11);
+            stateT.setTextColor(s.state.startsWith("失败") ? COL_DANGER_TEXT : TEXT_SUB);
+            row.addView(stateT);
+            TextView metaT = new TextView(this);
+            metaT.setText("上次检查: " + (s.lastCheck == 0 ? "未检查"
+                    : new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(s.lastCheck))));
+            metaT.setTextSize(11);
+            metaT.setTextColor(TEXT_SUB);
+            row.addView(metaT);
+
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            btns.setPadding(0, dp(4), 0, 0);
+            Button editBtn = plainButton("编辑");
+            editBtn.setTextSize(11);
+            editBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showSubDialog(s); }
+            });
+            btns.addView(editBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button delBtn = dangerButton("删除");
+            delBtn.setTextSize(11);
+            delBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("删除订阅")
+                            .setMessage("确定删除「" + s.name + "」？（已下载的文件不受影响）")
+                            .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) {
+                                    subscriptions.remove(s);
+                                    saveSubscriptions();
+                                    rebuildSubscriptions();
+                                    appendLog("订阅[" + s.name + "] 已删除");
+                                }
+                            })
+                            .setNegativeButton("取消", null).show();
+                }
+            });
+            LinearLayout.LayoutParams dblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            dblp.leftMargin = dp(6);
+            btns.addView(delBtn, dblp);
+            boolean canInstall = "已下载".equals(s.state) && !s.localPath.isEmpty()
+                    && lower(s.assetName).endsWith(".apk");
+            if (canInstall) {
+                Button insBtn = primaryButton("安装");
+                insBtn.setTextSize(11);
+                insBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { subscribeInstall(s); }
+                });
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                ilp.leftMargin = dp(6);
+                btns.addView(insBtn, ilp);
+            }
+            row.addView(btns);
+            subListContainer.addView(row);
+        }
+        String recent = "";
+        for (Subscription s : subscriptions) {
+            if (!s.lastDownloadName.isEmpty()) {
+                recent = "最近自动下载: " + s.name + " → " + s.lastDownloadName
+                        + (s.lastDownloadPath.startsWith("content://")
+                           ? "（Download/ShanzaiAutoUpdate/）"
+                           : "（" + s.lastDownloadPath + "）");
+                break;
+            }
+        }
+        subLastDownloadText.setText(recent.isEmpty() ? "尚未自动下载过文件" : recent);
+    }
+
+    /** 添加/编辑订阅弹窗：名称、链接、仅 WiFi、自动下载、匹配规则 */
+    private void showSubDialog(final Subscription editing) {
+        if (isFinishing() || isDestroyed()) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), 0);
+        final EditText nameE = new EditText(this);
+        nameE.setHint("名称（如 MAA / 终末地MAA）");
+        nameE.setSingleLine(true);
+        final EditText urlE = new EditText(this);
+        urlE.setHint("链接：GitHub Release 页或固定直链");
+        urlE.setSingleLine(true);
+        final Switch wifiS = new Switch(this);
+        wifiS.setText("仅 WiFi 时下载");
+        wifiS.setTextSize(12);
+        final Switch autoS = new Switch(this);
+        autoS.setText("发现新版本自动下载");
+        autoS.setTextSize(12);
+        final EditText rulesE = new EditText(this);
+        rulesE.setHint("资产匹配关键词（逗号分隔，留空=win-x64,zip）");
+        rulesE.setSingleLine(true);
+        if (editing != null) {
+            nameE.setText(editing.name);
+            urlE.setText(editing.url);
+            wifiS.setChecked(editing.wifiOnly);
+            autoS.setChecked(editing.autoDownload);
+            rulesE.setText(editing.matchRules);
+        } else {
+            autoS.setChecked(true);
+        }
+        box.addView(nameE);
+        box.addView(urlE, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) urlE.getLayoutParams()).topMargin = dp(6);
+        box.addView(wifiS, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(autoS, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(rulesE, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle(editing == null ? "添加订阅" : "编辑订阅")
+                .setView(box)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        String name = nameE.getText().toString().trim();
+                        String url = urlE.getText().toString().trim();
+                        if (name.isEmpty()) { toast("请填写名称"); return; }
+                        if (!url.isEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+                            toast("链接需以 http:// 或 https:// 开头");
+                            return;
+                        }
+                        final Subscription s = editing != null ? editing
+                                : newSub(name.isEmpty() ? "订阅" : name);
+                        final boolean isNew = editing == null;
+                        if (isNew) subscriptions.add(s);
+                        s.name = name;
+                        s.url = url;
+                        s.wifiOnly = wifiS.isChecked();
+                        s.autoDownload = autoS.isChecked();
+                        s.matchRules = rulesE.getText().toString().trim();
+                        saveSubscriptions();
+                        rebuildSubscriptions();
+                        appendLog("订阅[" + s.name + "] 已" + (isNew ? "添加" : "更新")
+                                + "（" + (s.url.isEmpty() ? "未配置链接" : "已配置链接") + "）");
+                        if (isNew && !s.url.isEmpty()) {
+                            s.busy = true;
+                            if (subPool == null) subPool = Executors.newFixedThreadPool(2);
+                            subPool.submit(new Runnable() {
+                                @Override public void run() {
+                                    try { checkSubscription(s, true); } finally { s.busy = false; }
+                                }
+                            });
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ---------------- 第一批新增：校验 / 重试 / 合并 / 清理 ----------------
