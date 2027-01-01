@@ -1563,7 +1563,6 @@ public class MainActivity extends Activity {
         addShowToggle(dCard0, "限速", "show_limit");
         addShowToggle(dCard0, "仅 WiFi 下载", "show_wifi");
         addShowToggle(dCard0, "镜像加速", "show_mirror");
-        addShowToggle(dCard0, "自定义镜像前缀", "show_mirror_prefix");
         addShowToggle(dCard0, "悬浮球入口", "show_float");
         addShowToggle(dCard0, "通知栏常驻入口", "show_notify");
         addShowToggle(dCard0, "自动更新开关", "show_auto_update");
@@ -1636,7 +1635,7 @@ public class MainActivity extends Activity {
 
         autoMirrorCheck = new Switch(this);
         tintSwitch(autoMirrorCheck);
-        autoMirrorCheck.setText("自动镜像测速（下载 GitHub 资产时自动选最快通道）");
+        autoMirrorCheck.setText("自动镜像测速（未开手动镜像时，自动选最快通道）");
         autoMirrorCheck.setTextSize(12);
         autoMirrorCheck.setTextColor(COL_CHECK_TEXT);
         autoMirrorCheck.setPadding(0, dp(4), 0, 0);
@@ -1650,7 +1649,7 @@ public class MainActivity extends Activity {
 
         mirrorCheck = new Switch(this);
         tintSwitch(mirrorCheck);
-        mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
+        mirrorCheck.setText("手动镜像加速（自定前缀，优先于自动测速）");
         mirrorCheck.setTextSize(12);
         mirrorCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(mirrorCheck);
@@ -1845,9 +1844,10 @@ public class MainActivity extends Activity {
     private void applyRowVisibility() {
         wifiCheck.setVisibility(showPref("show_wifi") ? View.VISIBLE : View.GONE);
         mirrorCheck.setVisibility(showPref("show_mirror") ? View.VISIBLE : View.GONE);
-        mirrorInput.setVisibility((showPref("show_mirror") && mirrorCheck.isChecked()
-                && showPref("show_mirror_prefix")) ? View.VISIBLE : View.GONE);
+        autoMirrorCheck.setVisibility(showPref("show_mirror") ? View.VISIBLE : View.GONE);
+        mirrorInput.setVisibility((showPref("show_mirror") && mirrorCheck.isChecked()) ? View.VISIBLE : View.GONE);
         if (rowThreads != null) rowThreads.setVisibility(showPref("show_threads") ? View.VISIBLE : View.GONE);
+        autoThreadsCheck.setVisibility(showPref("show_threads") ? View.VISIBLE : View.GONE);
         if (rowLimit != null) rowLimit.setVisibility(showPref("show_limit") ? View.VISIBLE : View.GONE);
         floatBallCheck.setVisibility(showPref("show_float") ? View.VISIBLE : View.GONE);
         notifyEntryCheck.setVisibility(showPref("show_notify") ? View.VISIBLE : View.GONE);
