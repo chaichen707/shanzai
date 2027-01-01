@@ -21,8 +21,12 @@ import android.content.pm.ShortcutInfo;
 import android.content.pm.Signature;
 import android.content.pm.ShortcutManager;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.Icon;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
@@ -253,46 +257,120 @@ public class MainActivity extends Activity {
     private int COL_CHECK_TEXT, COL_HINT;
     private int COL_BTN2_BG, COL_BTN2_PRESSED, COL_ACCENT;
     private int COL_DANGER_TEXT, COL_DANGER_BG, COL_DANGER_PRESSED;
+    private int COL_TRACK;                                   // 进度条轨道
+    private static final int GRAD_A = 0xFF35D6FF;            // 青（参考设计渐变起点）
+    private static final int GRAD_B = 0xFF2F6BFF;            // 蓝（参考设计渐变终点）
+    private LinearLayout chunkCard, chunkBars;               // 多线程分块进度卡
+    private int chunkCountBuilt = 0;
 
     /** 按系统夜间模式取色：浅色保持原配色，深色用低亮度蓝灰板 */
+    /** 参考设计色板：深色科技风（青→蓝渐变强调色），主界面统一使用该观感 */
     private void resolveThemeColors() {
-        boolean dark = (getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
-                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-        if (dark) {
-            TEXT_MAIN = Color.parseColor("#E1E7EE");
-            TEXT_SUB = Color.parseColor("#8FA1B3");
-            COL_BG = Color.parseColor("#0F141A");
-            COL_CARD = Color.parseColor("#1A2129");
-            COL_INPUT_BG = Color.parseColor("#232B34");
-            COL_INPUT_STROKE = Color.parseColor("#2E3A46");
-            COL_LOG_BG = Color.parseColor("#10161C");
-            COL_LOG_TEXT = Color.parseColor("#8FA1B3");
-            COL_CHECK_TEXT = Color.parseColor("#C3CFDB");
-            COL_HINT = Color.parseColor("#6B7B8C");
-            COL_BTN2_BG = Color.parseColor("#1E2A38");
-            COL_BTN2_PRESSED = Color.parseColor("#2A3A4C");
-            COL_ACCENT = Color.parseColor("#64B5F6");
-            COL_DANGER_TEXT = Color.parseColor("#EF9A9A");
-            COL_DANGER_BG = Color.parseColor("#3A2224");
-            COL_DANGER_PRESSED = Color.parseColor("#4A2A2C");
-        } else {
-            TEXT_MAIN = Color.parseColor("#263238");
-            TEXT_SUB = Color.parseColor("#78909C");
-            COL_BG = Color.parseColor("#F2F4F8");
-            COL_CARD = Color.WHITE;
-            COL_INPUT_BG = Color.parseColor("#F5F7FA");
-            COL_INPUT_STROKE = Color.parseColor("#E3E8F0");
-            COL_LOG_BG = Color.parseColor("#F7F9FC");
-            COL_LOG_TEXT = Color.parseColor("#607D8B");
-            COL_CHECK_TEXT = Color.parseColor("#37474F");
-            COL_HINT = Color.parseColor("#9AA7B5");
-            COL_BTN2_BG = Color.parseColor("#E8F1FD");
-            COL_BTN2_PRESSED = Color.parseColor("#CFE2F9");
-            COL_ACCENT = DARK_BLUE;
-            COL_DANGER_TEXT = Color.parseColor("#C62828");
-            COL_DANGER_BG = Color.parseColor("#FDECEA");
-            COL_DANGER_PRESSED = Color.parseColor("#F6C9C9");
+        TEXT_MAIN = Color.parseColor("#E9EEF8");
+        TEXT_SUB = Color.parseColor("#8B98B0");
+        COL_BG = Color.parseColor("#0B0F1A");
+        COL_CARD = Color.parseColor("#151C2C");
+        COL_INPUT_BG = Color.parseColor("#1B2436");
+        COL_INPUT_STROKE = Color.parseColor("#27334C");
+        COL_LOG_BG = Color.parseColor("#0D1422");
+        COL_LOG_TEXT = Color.parseColor("#8B98B0");
+        COL_CHECK_TEXT = Color.parseColor("#C9D4E6");
+        COL_HINT = Color.parseColor("#63718C");
+        COL_BTN2_BG = Color.parseColor("#1C2740");
+        COL_BTN2_PRESSED = Color.parseColor("#263454");
+        COL_ACCENT = Color.parseColor("#35D6FF");
+        COL_DANGER_TEXT = Color.parseColor("#FF7A7A");
+        COL_DANGER_BG = Color.parseColor("#33222A");
+        COL_DANGER_PRESSED = Color.parseColor("#452A30");
+        COL_TRACK = Color.parseColor("#222D45");
+    }
+
+    /** 青→蓝渐变胶囊进度条（参考设计） */
+    private android.graphics.drawable.Drawable gradientProgressBarDrawable() {
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(COL_TRACK);
+        track.setCornerRadius(dp(8));
+        GradientDrawable fill = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{GRAD_A, GRAD_B});
+        fill.setCornerRadius(dp(8));
+        android.graphics.drawable.ClipDrawable clip = new android.graphics.drawable.ClipDrawable(
+                fill, Gravity.LEFT, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable ld = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{track, clip});
+        ld.setId(0, android.R.id.background);
+        ld.setId(1, android.R.id.progress);
+        return ld;
+    }
+
+    /** 大号百分比文字青→蓝渐变（参考设计） */
+    private void applyPercentGradient() {
+        try {
+            float w = progressPct.getPaint().measureText(progressPct.getText().toString());
+            if (w <= 0) w = dp(140);
+            progressPct.getPaint().setShader(new LinearGradient(0, 0, w, 0,
+                    GRAD_A, GRAD_B, Shader.TileMode.CLAMP));
+            progressPct.invalidate();
+        } catch (Exception ignored) {}
+    }
+
+    /** 圆形控制按钮：主钮青→蓝渐变，副钮深色底白符号（参考设计） */
+    private Button roundControl(String glyph, boolean primary) {
+        Button b = new Button(this);
+        b.setText(glyph);
+        b.setTextSize(primary ? 22 : 16);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setPadding(0, 0, 0, 0);
+        GradientDrawable normal = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                primary ? new int[]{GRAD_A, GRAD_B} : new int[]{COL_BTN2_BG, COL_BTN2_BG});
+        normal.setShape(GradientDrawable.OVAL);
+        GradientDrawable pressed = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                primary ? new int[]{0xFF2F6BFF, 0xFF1E4FC0} : new int[]{COL_BTN2_PRESSED, COL_BTN2_PRESSED});
+        pressed.setShape(GradientDrawable.OVAL);
+        b.setBackground(pressable(normal, pressed));
+        b.setStateListAnimator(null);
+        return b;
+    }
+
+    /** 原生滑块跟随参考设计配色：选中轨道亮青、滑块白（API 24+，低版本用系统默认） */
+    private void tintSwitch(Switch s) {
+        if (Build.VERSION.SDK_INT >= 24) {
+            int[][] ss = {{android.R.attr.state_checked}, {}};
+            s.setTrackTintList(new android.content.res.ColorStateList(ss,
+                    new int[]{0xFF35D6FF, 0xFF2A3450}));
+            s.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        }
+    }
+
+    /** 多线程分块进度卡：每条对应一个下载分块（参考设计的多轨进度） */
+    private void updateChunkBars() {
+        if (chunkCard == null || chunkBars == null) return;
+        Task cur = null;
+        for (Task t : tasks) {
+            if (t.status == 0) { cur = t; break; }
+        }
+        boolean show = cur != null && cur.chunks() > 1 && cur.size > 0;
+        chunkCard.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        if (chunkCountBuilt != cur.chunks()) {
+            chunkBars.removeAllViews();
+            for (int i = 0; i < cur.chunks(); i++) {
+                ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                pb.setMax(1000);
+                pb.setProgressDrawable(gradientProgressBarDrawable());
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+                lp.topMargin = dp(4);
+                chunkBars.addView(pb, lp);
+            }
+            chunkCountBuilt = cur.chunks();
+        }
+        for (int i = 0; i < cur.chunks(); i++) {
+            ProgressBar pb = (ProgressBar) chunkBars.getChildAt(i);
+            long total = cur.end(i) - cur.start(i) + 1;
+            long done = Math.max(0, Math.min(total, cur.pos[i] - cur.start(i)));
+            pb.setProgress((int) (done * 1000 / Math.max(1, total)));
         }
     }
 
@@ -1025,16 +1103,23 @@ public class MainActivity extends Activity {
         mainRoot.setPadding(dp(14), dp(12), dp(14), dp(24));
         mainRoot.setBackgroundColor(COL_BG);
 
-        // 紧凑头部：菜单按钮 + 标题
+        // 紧凑头部：闪电图标 + 标题（深色卡片风，参考设计）
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        GradientDrawable hg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR, new int[]{BLUE, DARK_BLUE});
-        hg.setCornerRadius(dp(18));
-        header.setBackground(hg);
+        header.setBackground(roundRect(COL_CARD, 18));
         header.setElevation(dp(3));
-        header.setPadding(dp(10), dp(10), dp(16), dp(10));
+        header.setPadding(dp(12), dp(12), dp(16), dp(12));
+
+        TextView bolt = new TextView(this);
+        bolt.setText("⚡");
+        bolt.setTextSize(20);
+        bolt.setGravity(Gravity.CENTER);
+        GradientDrawable boltBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{GRAD_A, GRAD_B});
+        boltBg.setCornerRadius(dp(12));
+        bolt.setBackground(boltBg);
+        header.addView(bolt, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -1142,18 +1227,17 @@ public class MainActivity extends Activity {
         LinearLayout card3 = newCard("③ 下载");
         progressPct = new TextView(this);
         progressPct.setText("0%");
-        progressPct.setTextSize(44);
+        progressPct.setTextSize(52);
         progressPct.setTypeface(null, Typeface.BOLD);
-        progressPct.setTextColor(COL_ACCENT);
         card3.addView(progressPct);
+        applyPercentGradient();
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(1000);
-        progressBar.setProgressTintList(ColorStateList.valueOf(BLUE));
-        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(COL_INPUT_STROKE));
+        progressBar.setProgressDrawable(gradientProgressBarDrawable());
         progressBar.setPadding(0, dp(8), 0, 0);
         card3.addView(progressBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(14)));
 
         statusText = new TextView(this);
         statusText.setText("就绪");
@@ -1162,29 +1246,31 @@ public class MainActivity extends Activity {
         statusText.setPadding(0, dp(6), 0, 0);
         card3.addView(statusText);
 
+        // 圆形控制钮行：▶ 下载 / ‖ 暂停·继续 / ✕ 取消（参考设计）
         LinearLayout row3 = new LinearLayout(this);
         row3.setOrientation(LinearLayout.HORIZONTAL);
-        row3.setPadding(0, dp(8), 0, 0);
-        downloadBtn = primaryButton("下载所选");
+        row3.setGravity(Gravity.CENTER_HORIZONTAL);
+        row3.setPadding(0, dp(14), 0, 0);
+        downloadBtn = roundControl("▶", true);
         downloadBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startDownload(); }
         });
-        row3.addView(downloadBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
-        pauseBtn = plainButton("暂停");
+        row3.addView(downloadBtn, new LinearLayout.LayoutParams(dp(64), dp(64)));
+        pauseBtn = roundControl("‖", false);
         pauseBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (downloading) { doPause(); } else { doResume(); }
             }
         });
-        LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pslp.leftMargin = dp(6);
+        LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(dp(52), dp(52));
+        pslp.leftMargin = dp(18);
         row3.addView(pauseBtn, pslp);
-        cancelBtn = dangerButton("取消");
+        cancelBtn = roundControl("✕", false);
         cancelBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doCancel(); }
         });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        clp.leftMargin = dp(6);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(52), dp(52));
+        clp.leftMargin = dp(18);
         row3.addView(cancelBtn, clp);
         card3.addView(row3);
 
@@ -1198,6 +1284,25 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.topMargin = dp(6);
         card3.addView(retryFailedBtn, rlp);
+
+        // 分块进度卡：多线程每条进度一目了然（参考设计多轨条）
+        chunkCard = new LinearLayout(this);
+        chunkCard.setOrientation(LinearLayout.VERTICAL);
+        chunkCard.setBackground(roundRect(COL_CARD, 12));
+        chunkCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        chunkCard.setVisibility(View.GONE);
+        TextView chunkTitle = new TextView(this);
+        chunkTitle.setText("分块进度（多线程）");
+        chunkTitle.setTextSize(11);
+        chunkTitle.setTextColor(TEXT_SUB);
+        chunkCard.addView(chunkTitle);
+        chunkBars = new LinearLayout(this);
+        chunkBars.setOrientation(LinearLayout.VERTICAL);
+        chunkCard.addView(chunkBars);
+        LinearLayout.LayoutParams cclp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cclp.topMargin = dp(10);
+        card3.addView(chunkCard, cclp);
 
         logText = new TextView(this);
         logText.setTextSize(11);
@@ -1371,12 +1476,14 @@ public class MainActivity extends Activity {
         this.rowLimit = rowLimit;
 
         wifiCheck = new Switch(this);
+        tintSwitch(wifiCheck);
         wifiCheck.setText("仅 WiFi 下载");
         wifiCheck.setTextSize(12);
         wifiCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(wifiCheck);
 
         mirrorCheck = new Switch(this);
+        tintSwitch(mirrorCheck);
         mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
         mirrorCheck.setTextSize(12);
         mirrorCheck.setTextColor(COL_CHECK_TEXT);
@@ -1419,6 +1526,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         floatBallCheck = new Switch(this);
+        tintSwitch(floatBallCheck);
         floatBallCheck.setText("悬浮球入口（其他应用上方的小球，点一下回到闪载）");
         floatBallCheck.setTextSize(12);
         floatBallCheck.setTextColor(COL_CHECK_TEXT);
@@ -1429,6 +1537,7 @@ public class MainActivity extends Activity {
         dCard2.addView(floatBallCheck);
 
         notifyEntryCheck = new Switch(this);
+        tintSwitch(notifyEntryCheck);
         notifyEntryCheck.setText("通知栏常驻入口（下拉通知点一下进入闪载）");
         notifyEntryCheck.setTextSize(12);
         notifyEntryCheck.setTextColor(COL_CHECK_TEXT);
@@ -1439,28 +1548,65 @@ public class MainActivity extends Activity {
         dCard2.addView(notifyEntryCheck);
         drawerRoot.addView(dCard2);
 
-        // 分组 2.5：自动更新订阅（MAA / 终末地）
-        LinearLayout dCardSub = newCard("自动更新订阅（MAA / 终末地）");
+        // 分组 2.5：自动更新订阅（MAA / 终末地）——参考设计宣传卡 + 订阅卡片
+        LinearLayout dCardSub = newCard(null);
+        LinearLayout promo = new LinearLayout(this);
+        promo.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable promoBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF182238, 0xFF0F1626});
+        promoBg.setCornerRadius(dp(14));
+        promo.setBackground(promoBg);
+        promo.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout promoHead = new LinearLayout(this);
+        promoHead.setOrientation(LinearLayout.HORIZONTAL);
+        promoHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView promoIcon = new TextView(this);
+        promoIcon.setText("⬆");
+        promoIcon.setTextSize(15);
+        promoIcon.setGravity(Gravity.CENTER);
+        GradientDrawable pibg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{GRAD_A, GRAD_B});
+        pibg.setCornerRadius(dp(10));
+        promoIcon.setBackground(pibg);
+        promoHead.addView(promoIcon, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        TextView promoTitle = new TextView(this);
+        promoTitle.setText("让工具保持最新");
+        promoTitle.setTextSize(14);
+        promoTitle.setTypeface(null, Typeface.BOLD);
+        promoTitle.setTextColor(TEXT_MAIN);
+        LinearLayout.LayoutParams ptlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ptlp.leftMargin = dp(10);
+        promoHead.addView(promoTitle, ptlp);
+        promo.addView(promoHead);
+        TextView promoSub = new TextView(this);
+        promoSub.setText("自动跟踪 MAA / 终末地的新版本，发现即保存到下载目录");
+        promoSub.setTextSize(11);
+        promoSub.setTextColor(TEXT_SUB);
+        promoSub.setPadding(0, dp(6), 0, dp(10));
+        promo.addView(promoSub);
+        Button subCheckBtn = primaryButton("全部检查");
+        subCheckBtn.setTextSize(14);
+        subCheckBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { runSubscriptionChecks(true); }
+        });
+        promo.addView(subCheckBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+        dCardSub.addView(promo);
+
         subListContainer = new LinearLayout(this);
         subListContainer.setOrientation(LinearLayout.VERTICAL);
+        subListContainer.setPadding(0, dp(10), 0, 0);
         dCardSub.addView(subListContainer);
         LinearLayout subBtnRow = new LinearLayout(this);
         subBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        subBtnRow.setPadding(0, dp(6), 0, 0);
-        Button subAddBtn = plainButton("添加订阅");
+        subBtnRow.setPadding(0, dp(4), 0, 0);
+        Button subAddBtn = plainButton("＋ 添加订阅");
         subAddBtn.setTextSize(12);
         subAddBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showSubDialog(null); }
         });
-        subBtnRow.addView(subAddBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button subCheckBtn = plainButton("立即检查");
-        subCheckBtn.setTextSize(12);
-        subCheckBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { runSubscriptionChecks(true); }
-        });
-        LinearLayout.LayoutParams scblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        scblp.leftMargin = dp(6);
-        subBtnRow.addView(subCheckBtn, scblp);
+        subBtnRow.addView(subAddBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         dCardSub.addView(subBtnRow);
         subLastDownloadText = new TextView(this);
         subLastDownloadText.setTextSize(11);
@@ -1496,6 +1642,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         autoUpdateCheck = new Switch(this);
+        tintSwitch(autoUpdateCheck);
         autoUpdateCheck.setText("每次启动自动检查并下载新版本（GitHub 仓库最新 Release 的 APK）");
         autoUpdateCheck.setTextSize(12);
         autoUpdateCheck.setTextColor(COL_CHECK_TEXT);
@@ -1570,6 +1717,7 @@ public class MainActivity extends Activity {
 
     private void addShowToggle(LinearLayout parent, String label, final String key) {
         Switch cb = new Switch(this);
+        tintSwitch(cb);
         cb.setText("显示：" + label);
         cb.setTextSize(12);
         cb.setTextColor(COL_CHECK_TEXT);
@@ -1870,7 +2018,7 @@ public class MainActivity extends Activity {
         parseBtn.setEnabled(!downloading);
         downloadBtn.setEnabled(!downloading && !unfinished);
         pauseBtn.setEnabled(downloading || unfinished);
-        pauseBtn.setText(downloading && !paused ? "暂停" : "继续");
+        pauseBtn.setText(downloading && !paused ? "‖" : "▶");
         cancelBtn.setEnabled(downloading || unfinished);
         retryFailedBtn.setVisibility(failed && !downloading ? View.VISIBLE : View.GONE);
     }
@@ -2920,6 +3068,8 @@ public class MainActivity extends Activity {
         doneBytes.set(done);
         progressBar.setProgress(totalBytes > 0 ? (int) Math.min(1000, done * 1000 / totalBytes) : 0);
         progressPct.setText(totalBytes > 0 ? String.format(Locale.ROOT, "%.0f%%", done * 100.0 / totalBytes) : "0%");
+        applyPercentGradient();
+        chunkCountBuilt = 0;
         startDlService();
         maybeBatteryHint();   // Issue #16：一次性提示休眠冻结风险
         ui.post(new Runnable() {
@@ -2952,6 +3102,8 @@ public class MainActivity extends Activity {
                     s = currentFile + "  " + pct + "  " + human((long) speed) + "/s" + eta;
                 }
                 progressPct.setText(totalBytes > 0 ? pct : "—");
+                applyPercentGradient();
+                updateChunkBars();
                 statusText.setText(s);
                 if (totalBytes > 0) {
                     progressBar.setProgress((int) Math.min(1000, d * 1000 / totalBytes));
@@ -3044,7 +3196,7 @@ public class MainActivity extends Activity {
                                 msg += "，平均 " + human(bytes * 1000 / elapsed) + "/s";
                             }
                             if (ffail == 0 && totalBytes > 0) progressBar.setProgress(1000);
-                            if (ffail == 0) progressPct.setText("100%");
+                            if (ffail == 0) { progressPct.setText("100%"); applyPercentGradient(); }
                             if (ffail == 0) {
                                 DownloadService.update(MainActivity.this, "下载完成：" + fok + " 个文件", 0, 0, false);
                             }
@@ -4840,24 +4992,51 @@ public class MainActivity extends Activity {
         for (final Subscription s : subscriptions) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
-            row.setBackground(roundRect(COL_INPUT_BG, 10));
-            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            row.setBackground(roundRect(COL_INPUT_BG, 12));
+            row.setPadding(dp(10), dp(8), dp(10), dp(10));
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(6);
+            rlp.topMargin = dp(8);
             row.setLayoutParams(rlp);
 
+            // 顶行：渐变图标块 + 名称/状态色点 + 启用滑块
             LinearLayout head = new LinearLayout(this);
             head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView icon = new TextView(this);
+            icon.setText("⚡");
+            icon.setTextSize(14);
+            icon.setGravity(Gravity.CENTER);
+            GradientDrawable ibg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{GRAD_A, GRAD_B});
+            ibg.setCornerRadius(dp(10));
+            icon.setBackground(ibg);
+            head.addView(icon, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+            LinearLayout infoCol = new LinearLayout(this);
+            infoCol.setOrientation(LinearLayout.VERTICAL);
             TextView nameT = new TextView(this);
             nameT.setText(s.name);
             nameT.setTextSize(13);
             nameT.setTypeface(null, Typeface.BOLD);
             nameT.setTextColor(TEXT_MAIN);
-            head.addView(nameT, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            infoCol.addView(nameT);
+            int stColor = COL_HINT;
+            if (s.state.startsWith("已是最新") || s.state.equals("已下载")) stColor = 0xFF66D88A;
+            else if (s.state.startsWith("发现新版") || s.state.equals("下载中")) stColor = 0xFFFFB74D;
+            else if (s.state.equals("检查中")) stColor = COL_ACCENT;
+            else if (s.state.startsWith("失败")) stColor = 0xFFFF7A7A;
+            TextView stateT = new TextView(this);
+            stateT.setText("● " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
+                    + (s.assetName.isEmpty() ? "" : " · " + s.assetName));
+            stateT.setTextSize(11);
+            stateT.setTextColor(stColor);
+            infoCol.addView(stateT);
+            LinearLayout.LayoutParams iclp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            iclp.leftMargin = dp(10);
+            head.addView(infoCol, iclp);
             Switch en = new Switch(this);
             en.setChecked(s.enabled);
+            tintSwitch(en);
             en.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) {
                     s.enabled = isChecked;
@@ -4868,29 +5047,42 @@ public class MainActivity extends Activity {
             head.addView(en, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             row.addView(head);
 
-            String info = "状态: " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
-                    + (s.assetName.isEmpty() ? "" : " · " + s.assetName);
-            TextView stateT = new TextView(this);
-            stateT.setText(info);
-            stateT.setTextSize(11);
-            stateT.setTextColor(s.state.startsWith("失败") ? COL_DANGER_TEXT : TEXT_SUB);
-            row.addView(stateT);
             TextView metaT = new TextView(this);
             metaT.setText("上次检查: " + (s.lastCheck == 0 ? "未检查"
                     : new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(s.lastCheck))));
             metaT.setTextSize(11);
             metaT.setTextColor(TEXT_SUB);
+            metaT.setPadding(0, dp(4), 0, 0);
             row.addView(metaT);
 
             LinearLayout btns = new LinearLayout(this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
-            btns.setPadding(0, dp(4), 0, 0);
+            btns.setPadding(0, dp(6), 0, 0);
+            if (s.state.startsWith("发现新版")) {
+                Button upd = primaryButton("下载");
+                upd.setTextSize(11);
+                upd.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (s.busy) { toast("该订阅正在处理中"); return; }
+                        s.busy = true;
+                        if (subPool == null) subPool = Executors.newFixedThreadPool(2);
+                        subPool.submit(new Runnable() {
+                            @Override public void run() {
+                                try { downloadSubscription(s, true); } finally { s.busy = false; }
+                            }
+                        });
+                    }
+                });
+                btns.addView(upd, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
             Button editBtn = plainButton("编辑");
             editBtn.setTextSize(11);
             editBtn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showSubDialog(s); }
             });
-            btns.addView(editBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (s.state.startsWith("发现新版")) elp.leftMargin = dp(6);
+            btns.addView(editBtn, elp);
             Button delBtn = dangerButton("删除");
             delBtn.setTextSize(11);
             delBtn.setOnClickListener(new View.OnClickListener() {
