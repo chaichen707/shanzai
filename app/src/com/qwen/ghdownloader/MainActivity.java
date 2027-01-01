@@ -1015,6 +1015,22 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         tlp.leftMargin = dp(10);
         header.addView(titleCol, tlp);
+
+        // 右上角：手动检查更新（主页角落快捷入口，抽屉「工具与关于」里保留完整入口）
+        TextView refreshBtn = new TextView(this);
+        refreshBtn.setText("↻");
+        refreshBtn.setTextSize(18);
+        refreshBtn.setTypeface(null, Typeface.BOLD);
+        refreshBtn.setTextColor(Color.WHITE);
+        refreshBtn.setGravity(Gravity.CENTER);
+        refreshBtn.setBackground(pressable(roundRect(Color.parseColor("#33FFFFFF"), 12),
+                roundRect(Color.parseColor("#55FFFFFF"), 12)));
+        LinearLayout.LayoutParams rlpH = new LinearLayout.LayoutParams(dp(44), dp(44));
+        rlpH.leftMargin = dp(6);
+        header.addView(refreshBtn, rlpH);
+        refreshBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkUpdateNow(true); }
+        });
         mainRoot.addView(header);
 
         // ① 输入链接
