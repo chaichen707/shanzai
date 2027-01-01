@@ -152,3 +152,20 @@
 - 断点续传：分块文件长度对齐、合并前后长度校验、分块失败降级单流前先 `awaitChunksQuietly`、`generation` 代次失效，路径正确。
 - 更新包 SHA-256 校验通过后才 `publishToDownloads`，不通过不写历史、不标记成功，顺序正确。
 - `DownloadService` 前台服务类型与权限、`UpdateFileProvider` 仅本应用可用（`exported=false` + 临时授权）配置正确。
+
+
+---
+
+## 2.6 (vc18) 修复记录
+
+以上 P1-1 ~ P1-5 与 P2-2、P2-3 已在 2.6（versionCode 18）中修复，改动集中在 `MainActivity.java`。以下为逐项实现与验证。
+
+| 项 | 修复实现 | 模拟器验证（Android 14 / API 34，Mock 指向本仓库 Release 结构） |
+|---|---|---|
+| P1-1 | 新增 `autoFilledInput` 记录剪贴板自动填入内容；`onUpdateFound` 中仅当输入框仍等于该内容且候选列表为空时，才视为“未被用户修改”，允许更新覆盖；其他填入入口清空该标记 | 剪贴板写入普通链接后启动：日志 `自动更新：输入框为剪贴板自动填入，改为下载新版本`，随后正常下载并安装 |
+| P1-2 | `onUpdateFound` 将同名且 `status == 2`（失败）的更新任务视为可续任务，走 `doResume()` 重置进度重下；作废任务（`status == 3`）在 `hasUnfinished()` 中忽略 | Mock 返回错误 `digest`：下载失败 `status=2` 并保留会话；切换为正确 `digest` 后重启：日志 `继续上次未完成的新版本下载` → 下载、校验通过并调起安装器 |
+| P1-3 | 新增 `pendingUpdateReady / pendingUpdateReadyName`：完成回调区分前台/后台；后台保留待安装状态并调用 `notifyUpdateReady()` 发通知（渠道 `shanzai_update`，点击打开应用）；`onResume` 兜底继续 `beginUpdateInstall()`；`beginUpdateInstall` 与 `doCancel` 取消通知 | Mock 限速下载中按 Home 切后台：下载完成日志 `当前不在前台，回到应用后继续安装`，通知栏出现“新版本已下载完成”，未直接弹安装器；重新打开应用后日志 `回到应用，继续安装新版本` 并调起系统安装器 |
+| P1-4 | `finalizeTask` 对更新包无条件执行 `verifyUpdateApk()`（包名、包内 versionCode、签名证书指纹）；API 有 digest 时再校验整包 SHA-256；无 digest 时写日志说明 | 让 API 返回 404 触发页面回退：日志 `GitHub API 解析失败(HTTP 404)，改用页面解析` → `安装包校验通过（包名一致、包内 vc19、签名指纹匹配）` → `本次无可用 SHA-256 摘要（页面回退），已按包签名与版本信息校验` → 调起安装器 |
+| P1-5 | `runSession` 使用局部变量 `sessionPool`，在任务 Runnable 的 `try/finally` 中 `pool.shutdown()`，并仅当字段 `pool` 仍指向本次池时关闭，避免误关新会话池 | 自动更新下载完成后检查应用进程线程：无 `pool-*` 线程残留；`cache/` 下校验副本已删除 |
+| P2-2 | `verifyUpdateApk()` 要求包名等于 `com.qwen.ghdownloader`、包内 `versionCode >` 当前版本、签名证书 SHA-256 等于 `UPDATE_CERT_SHA256`（`02d710eb...5306`，与 `shanzai.jks` 一致）；确定性不符抛 `UpdateVerifyException`，任务置 `status=3` 作废并写入 `update_bad_asset`，后续启动遇到同一 `tag|资产名` 直接跳过；重新开关「自动更新」时清除该记录 | 用包内 vc17 的 APK 冒充 tag/文件名 `v2.7-vc19`：日志 `校验未通过，已放弃该版本：安装包 versionCode 未高于当前版本（包内 vc17，当前 vc18）`，不发布、不弹安装；再次启动日志 `该版本安装包上次校验未通过，已跳过（v2.7-vc19）`，Mock 仅收到一次 API 请求、无下载请求 |
+| P2-3 | `onUpdateFound` 在 Android 6–9 缺存储权限时保存 `pendingUpdateInfo` 并请求权限；新增 `onRequestPermissionsResult`，授权后继续 `onUpdateFound(info)`，拒绝则记日志放弃 | 沙箱仅有 API 34 模拟器，未在 API 23–28 上实测；代码路径编译通过，逻辑为授权成功后异步续跑 |

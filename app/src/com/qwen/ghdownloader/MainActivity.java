@@ -18,6 +18,7 @@ import android.content.res.ColorStateList;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
+import android.content.pm.Signature;
 import android.content.pm.ShortcutManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -133,6 +134,9 @@ public class MainActivity extends Activity {
     // ---------------- 自动更新状态 ----------------
     private static final String UPDATE_OWNER = "chaichen707";
     private static final String UPDATE_REPO = "shanzai";
+    /** 与 build.sh 使用的 shanzai.jks 一致：自动更新安装包必须由该证书签名 */
+    private static final String UPDATE_CERT_SHA256 =
+            "02d710eba60cc22d898c4d8e1877359eb2acde59e2f5e961e5841af49f195306";
     /** 每次进程启动只自动检查一次 */
     private boolean updateCheckStarted = false;
     private volatile boolean updateChecking = false;
@@ -142,8 +146,17 @@ public class MainActivity extends Activity {
     private volatile String pendingUpdateAssetName = null;
     /** 自动更新安装包的期望 SHA-256（来自 Release API digest，可为空） */
     private volatile String pendingUpdateSha256 = null;
+    /** 自动更新目标 Release 的 tag（用于记录校验失败的坏资产） */
+    private volatile String pendingUpdateTag = null;
     /** 下载完成且成功后自动调起安装 */
     private volatile boolean pendingUpdateInstall = false;
+    /** 更新包已下载完成但当时不在前台：回前台后继续安装 */
+    private volatile boolean pendingUpdateReady = false;
+    private volatile String pendingUpdateReadyName = null;
+    /** 缺少存储权限（Android 6–9）时暂存的更新信息，授权后继续 */
+    private UpdateInfo pendingUpdateInfo = null;
+    /** 自动填入输入框的剪贴板内容，用于区分“自动填入”与“用户自己的内容” */
+    private String autoFilledInput = null;
     private boolean autoStartingUpdate = false;
     /** publishToDownloads 成功后的落点，供自动更新安装使用 */
     private volatile Uri lastPublishedUri = null;
@@ -281,6 +294,7 @@ public class MainActivity extends Activity {
         String url = extractUrl(text);
         if (url != null) {
             urlInput.setText(url);
+            autoFilledInput = null;
             toast("已接收分享链接，点「解析链接」");
         }
     }
@@ -362,6 +376,7 @@ public class MainActivity extends Activity {
                             String fallback = extractNonDeepSeekUrl(shareText);
                             if (fallback != null) {
                                 urlInput.setText(fallback);
+                                autoFilledInput = null;
                                 appendLog("已按纯文本方式填入分享中的链接");
                             }
                         }
@@ -719,6 +734,7 @@ public class MainActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         if (links.size() == 1) {
             urlInput.setText(links.get(0));
+            autoFilledInput = null;
             appendLog("已从 DeepSeek 分享提取到下载链接，开始解析");
             toast("已提取下载链接，正在解析");
             startParse();
@@ -747,6 +763,7 @@ public class MainActivity extends Activity {
                             return;
                         }
                         urlInput.setText(sb.toString());
+                        autoFilledInput = null;
                         appendLog("已从 DeepSeek 分享提取到 " + links.size() + " 个链接，开始解析所选");
                         startParse();
                     }
@@ -1128,6 +1145,9 @@ public class MainActivity extends Activity {
         autoUpdateCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 prefs().edit().putBoolean("auto_update", autoUpdateCheck.isChecked()).apply();
+                if (autoUpdateCheck.isChecked()) {
+                    prefs().edit().remove("update_bad_asset").apply();   // 重新开启时给一次重试机会
+                }
                 appendLog("自动更新已" + (autoUpdateCheck.isChecked() ? "开启" : "关闭"));
             }
         });
@@ -1271,6 +1291,20 @@ public class MainActivity extends Activity {
         activityResumed = true;
         clipboardReadForResume = false;
         FloatBallService.setAppForeground(true);
+        // 后台下载完成的更新包：回到前台后继续安装（P1-3）
+        if (pendingUpdateReady) {
+            boolean ready = lastPublishedName != null
+                    && lastPublishedName.equals(pendingUpdateReadyName)
+                    && (lastPublishedUri != null || lastPublishedFile != null);
+            pendingUpdateReady = false;
+            pendingUpdateReadyName = null;
+            if (ready) {
+                appendLog("自动更新：回到应用，继续安装新版本");
+                beginUpdateInstall();
+            } else {
+                appendLog("自动更新：待安装的安装包状态已变化，请到下载目录手动安装");
+            }
+        }
         if (pendingInstallAfterGrant) {
             pendingInstallAfterGrant = false;
             if (Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
@@ -1306,6 +1340,29 @@ public class MainActivity extends Activity {
         FloatBallService.setAppForeground(false);
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != 1) return;
+        boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (!granted) {
+            if (pendingUpdateInfo != null) {
+                pendingUpdateInfo = null;
+                appendLog("自动更新：未授予存储权限，跳过本次自动更新");
+            }
+            return;
+        }
+        if (pendingUpdateInfo != null) {
+            final UpdateInfo info = pendingUpdateInfo;
+            pendingUpdateInfo = null;
+            appendLog("自动更新：已授予存储权限，继续更新");
+            ui.post(new Runnable() {
+                @Override public void run() { onUpdateFound(info); }
+            });
+        }
+    }
+
     private void refreshControls() {
         boolean unfinished = hasUnfinished();
         boolean failed = hasFailed();
@@ -1317,8 +1374,9 @@ public class MainActivity extends Activity {
         retryFailedBtn.setVisibility(failed && !downloading ? View.VISIBLE : View.GONE);
     }
 
+    /** 未完成：0=待下/进行中、2=失败待重试；1=已完成、3=更新包校验未通过已作废 */
     private boolean hasUnfinished() {
-        for (Task t : tasks) if (t.status != 1) return true;
+        for (Task t : tasks) if (t.status == 0 || t.status == 2) return true;
         return false;
     }
 
@@ -1491,6 +1549,7 @@ public class MainActivity extends Activity {
                 && cleaned.length() < 2000 && !cleaned.matches(".*\\s.*")) {
             lastClipboardHandled = t;
             urlInput.setText(cleaned);
+            autoFilledInput = cleaned;
             return;
         }
 
@@ -1504,6 +1563,7 @@ public class MainActivity extends Activity {
         appendLog("剪贴板文本提取到 " + links.size() + " 个链接=" + links);
         if (links.size() == 1) {
             urlInput.setText(links.get(0));
+            autoFilledInput = links.get(0);
             toast("已从剪贴板识别到链接");
             return;
         }
@@ -1560,6 +1620,7 @@ public class MainActivity extends Activity {
                             return;
                         }
                         urlInput.setText(sb.toString());
+                        autoFilledInput = sb.toString();
                         toast("已填入所选链接");
                         appendLog("剪贴板已填入 " + count + " 个链接");
                     }
@@ -1584,6 +1645,7 @@ public class MainActivity extends Activity {
             String one = cleanUrl(text);
             if (one.startsWith("http://") || one.startsWith("https://")) {
                 urlInput.setText(one);
+                autoFilledInput = null;
                 toast("已粘贴");
             } else {
                 toast("剪贴板里没有可用链接");
@@ -1593,6 +1655,7 @@ public class MainActivity extends Activity {
         lastClipboardHandled = text;
         if (links.size() == 1) {
             urlInput.setText(links.get(0));
+            autoFilledInput = null;
             toast("已粘贴");
             return;
         }
@@ -1640,6 +1703,7 @@ public class MainActivity extends Activity {
                 t.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         urlInput.setText(url);
+                        autoFilledInput = null;
                         rootScroll.smoothScrollTo(0, 0);
                         toast("链接已填入，点「解析链接」或直接下载");
                     }
@@ -2130,6 +2194,7 @@ public class MainActivity extends Activity {
         sessionMirrorPrefix = mirrorInput.getText().toString();
         sessionLimit = LIMITS[limitSpinner.getSelectedItemPosition()];
 
+        autoFilledInput = null;
         tasks.clear();
         for (Candidate c : selected) {
             Task t = new Task();
@@ -2180,6 +2245,11 @@ public class MainActivity extends Activity {
         pendingUpdateInstall = false;
         pendingUpdateAssetName = null;
         pendingUpdateSha256 = null;
+        pendingUpdateTag = null;
+        pendingUpdateReady = false;
+        pendingUpdateReadyName = null;
+        pendingUpdateInfo = null;
+        cancelUpdateReadyNotification();
         if (!downloading) {
             cleanupParts();
             clearSession();
@@ -2250,14 +2320,17 @@ public class MainActivity extends Activity {
         lastTickBytes = doneBytes.get();
         ui.postDelayed(ticker, 500);
 
-        pool = Executors.newFixedThreadPool(sessionThreads + 1);
-        pool.submit(new Runnable() {
+        final ExecutorService sessionPool = Executors.newFixedThreadPool(sessionThreads + 1);
+        pool = sessionPool;
+        sessionPool.submit(new Runnable() {
             @Override public void run() {
+                try {
                 int ok = 0, fail = 0;
                 long start = System.currentTimeMillis();
                 for (Task t : tasks) {
                     if (cancelled || paused) break;
                     if (t.status == 1) { ok++; continue; }
+                    if (t.status == 3) continue;
                     currentFile = t.name;
                     try {
                         downloadTask(t);
@@ -2269,11 +2342,24 @@ public class MainActivity extends Activity {
                         appendLog("✔ " + t.name + " 已保存到下载目录");
                     } catch (Exception e) {
                         if (cancelled || paused) break;
-                        t.status = 2;
-                        fail++;
-                        saveSession();
-                        appendLog("✘ " + t.name + " 失败：" + e.getMessage());
-                        logThrowable("下载失败 " + t.url, e);
+                        if (e instanceof UpdateVerifyException) {
+                            // 更新包自身校验失败：重试也不会通过，作废任务并记录坏资产，避免每次启动重复下载
+                            t.status = 3;
+                            fail++;
+                            saveSession();
+                            appendLog("✘ " + t.name + " 校验未通过，已放弃该版本：" + e.getMessage());
+                            if (pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
+                                String badKey = (pendingUpdateTag == null ? "" : pendingUpdateTag)
+                                        + "|" + pendingUpdateAssetName;
+                                prefs().edit().putString("update_bad_asset", badKey).apply();
+                            }
+                        } else {
+                            t.status = 2;
+                            fail++;
+                            saveSession();
+                            appendLog("✘ " + t.name + " 失败：" + e.getMessage());
+                            logThrowable("下载失败 " + t.url, e);
+                        }
                     }
                 }
                 final boolean wasPaused = paused;
@@ -2324,16 +2410,30 @@ public class MainActivity extends Activity {
                             pendingUpdateInstall = false;
                             pendingUpdateAssetName = null;
                             pendingUpdateSha256 = null;
+                            pendingUpdateTag = null;
                             if (ffail == 0) {
-                                appendLog("自动更新：新版本下载完成，准备安装");
-                                beginUpdateInstall();
+                                appendLog("自动更新：新版本下载完成");
+                                if (activityResumed && !isFinishing() && !isDestroyed()) {
+                                    pendingUpdateReady = false;
+                                    pendingUpdateReadyName = null;
+                                    beginUpdateInstall();
+                                } else {
+                                    // 不在前台：保留待安装标记，发通知，回到应用时 onResume 续装
+                                    pendingUpdateReady = true;
+                                    pendingUpdateReadyName = lastPublishedName;
+                                    appendLog("自动更新：当前不在前台，回到应用后继续安装");
+                                    notifyUpdateReady();
+                                }
                             } else {
-                                appendLog("自动更新：新版本下载失败，跳过自动安装");
+                                appendLog("自动更新：新版本下载失败或校验未通过，跳过自动安装");
                             }
                         }
                         refreshControls();
                     }
                 });
+                } finally {
+                    if (pool == sessionPool) pool.shutdown();
+                }
             }
         });
     }
@@ -3052,6 +3152,23 @@ public class MainActivity extends Activity {
 
     // ---------------- 自动更新：每次启动检查仓库最新 Release 并下载 APK ----------------
 
+    /** 更新包自身校验失败（包名/版本/签名不符）：重试也不会通过，直接放弃该资产 */
+    private static class UpdateVerifyException extends IOException {
+        UpdateVerifyException(String msg) { super(msg); }
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(data);
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte x : d) sb.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return "";
+        }
+    }
+
     private static class UpdateInfo {
         int versionCode;
         String tag;
@@ -3092,6 +3209,67 @@ public class MainActivity extends Activity {
             return pi.versionName == null ? "?" : pi.versionName;
         } catch (Exception e) {
             return "?";
+        }
+    }
+
+    private static void copyFileTo(File src, File dst) throws IOException {
+        InputStream in = new FileInputStream(src);
+        OutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+            try { out.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * 校验下载到的更新包自身：包名一致、包内 versionCode 高于当前版本、签名证书指纹匹配。
+     * 复制到内部缓存再解析，避免外部存储路径在部分 ROM 上取不到包信息。
+     * 包信息不符抛 UpdateVerifyException（确定性失败）；读取/解析 IO 异常抛普通 IOException（可重试）。
+     */
+    @SuppressWarnings("deprecation")
+    private int verifyUpdateApk(File apk) throws IOException {
+        File probe = new File(getCacheDir(), "update_verify_" + System.currentTimeMillis() + ".apk");
+        try {
+            copyFileTo(apk, probe);
+            int flags = Build.VERSION.SDK_INT >= 28
+                    ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            PackageInfo pi;
+            try {
+                pi = getPackageManager().getPackageArchiveInfo(probe.getAbsolutePath(), flags);
+            } catch (Exception e) {
+                throw new IOException("解析安装包失败: " + e.getMessage());
+            }
+            if (pi == null) throw new IOException("无法解析安装包（文件可能损坏或不是 APK）");
+            if (!getPackageName().equals(pi.packageName)) {
+                throw new UpdateVerifyException("安装包包名不符: " + pi.packageName);
+            }
+            int vc = Build.VERSION.SDK_INT >= 28 ? (int) pi.getLongVersionCode() : pi.versionCode;
+            int cur = currentVersionCode();
+            if (vc <= cur) {
+                throw new UpdateVerifyException("安装包 versionCode 未高于当前版本（包内 vc" + vc
+                        + "，当前 vc" + cur + "）");
+            }
+            String certSha = null;
+            if (Build.VERSION.SDK_INT >= 28) {
+                if (pi.signingInfo != null) {
+                    Signature[] sigs = pi.signingInfo.getApkContentsSigners();
+                    if (sigs != null && sigs.length > 0) certSha = sha256Hex(sigs[0].toByteArray());
+                }
+            } else if (pi.signatures != null && pi.signatures.length > 0) {
+                certSha = sha256Hex(pi.signatures[0].toByteArray());
+            }
+            if (certSha == null || certSha.isEmpty()) throw new IOException("安装包缺少签名信息");
+            if (!UPDATE_CERT_SHA256.equalsIgnoreCase(certSha)) {
+                throw new UpdateVerifyException("安装包签名证书指纹不匹配: " + certSha);
+            }
+            return vc;
+        } finally {
+            try { if (probe.exists()) probe.delete(); } catch (Exception ignored) {}
         }
     }
 
@@ -3166,6 +3344,11 @@ public class MainActivity extends Activity {
     /** 主线程：确认当前没有在进行别的操作后，把新版本 APK 交给内置下载流程 */
     private void onUpdateFound(final UpdateInfo info) {
         if (isFinishing() || isDestroyed()) return;
+        String badKey = (info.tag == null ? "" : info.tag) + "|" + info.assetName;
+        if (badKey.equals(prefs().getString("update_bad_asset", ""))) {
+            appendLog("自动更新：该版本安装包上次校验未通过，已跳过（" + info.tag + "）");
+            return;
+        }
         if (downloading) {
             appendLog("自动更新：有下载任务进行中，跳过本次自动更新");
             return;
@@ -3174,12 +3357,23 @@ public class MainActivity extends Activity {
             appendLog("自动更新：已勾选仅 WiFi，当前不是 WiFi，跳过");
             return;
         }
+        // Android 6–9 首次没有存储权限：暂存更新信息，用户授权后在回调里继续（P2-3）
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingUpdateInfo = info;
+            appendLog("自动更新：需要存储权限，授权后继续");
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+            return;
+        }
         if (hasUnfinished()) {
             Task mine = null;
             boolean onlyMine = true;
             for (Task t : tasks) {
-                if (t.status == 1) continue;
-                if (mine == null && t.status == 0 && t.name != null && t.name.equals(info.assetName)) {
+                if (t.status == 1 || t.status == 3) continue;
+                // 上次失败的更新任务（status==2）只要名字等于本次更新资产，就视为可续任务（P1-2）
+                if (mine == null && t.name != null && t.name.equals(info.assetName)
+                        && (t.status == 0 || t.status == 2)) {
                     mine = t;
                 } else {
                     onlyMine = false;
@@ -3189,24 +3383,36 @@ public class MainActivity extends Activity {
                 appendLog("自动更新：继续上次未完成的新版本下载");
                 pendingUpdateAssetName = info.assetName;
                 pendingUpdateSha256 = info.sha256;
+                pendingUpdateTag = info.tag;
                 pendingUpdateInstall = true;
                 doResume();
                 if (!downloading) {
                     pendingUpdateInstall = false;
                     pendingUpdateAssetName = null;
                     pendingUpdateSha256 = null;
+                    pendingUpdateTag = null;
                 }
             } else {
                 appendLog("自动更新：有未完成的其他下载任务，跳过本次自动更新");
             }
             return;
         }
-        if (!urlInput.getText().toString().trim().isEmpty() || !candidates.isEmpty()) {
-            appendLog("自动更新：输入框或候选列表已有内容，跳过本次自动更新");
+        // 剪贴板自动填入的内容不算“用户输入”，只有用户自己填的才跳过（P1-1）
+        String in = urlInput.getText().toString().trim();
+        boolean untouchedAuto = autoFilledInput != null && autoFilledInput.equals(in)
+                && candidates.isEmpty();
+        if (!in.isEmpty() && !untouchedAuto) {
+            appendLog("自动更新：输入框已有用户内容，跳过本次自动更新");
             return;
         }
+        if (untouchedAuto) {
+            appendLog("自动更新：输入框为剪贴板自动填入，改为下载新版本");
+            urlInput.setText("");
+        }
+        autoFilledInput = null;
         pendingUpdateAssetName = info.assetName;
         pendingUpdateSha256 = info.sha256;
+        pendingUpdateTag = info.tag;
         pendingUpdateInstall = true;
         urlInput.setText(info.url);
         candidates.clear();
@@ -3225,6 +3431,7 @@ public class MainActivity extends Activity {
             pendingUpdateInstall = false;
             pendingUpdateAssetName = null;
             pendingUpdateSha256 = null;
+            pendingUpdateTag = null;
             appendLog("自动更新：下载未能启动（可能缺少权限或被其他任务占用）");
         } else {
             toast("发现新版本 " + info.tag + "，正在自动下载");
@@ -3233,6 +3440,7 @@ public class MainActivity extends Activity {
 
     /** 新版本下载完成：先确认可安装未知应用，再调起系统安装器 */
     private void beginUpdateInstall() {
+        cancelUpdateReadyNotification();
         if (lastPublishedUri == null && lastPublishedFile == null) {
             appendLog("自动更新：未找到已下载的安装包");
             toast("新版本已下载，请到下载目录手动安装");
@@ -3299,6 +3507,50 @@ public class MainActivity extends Activity {
             logThrowable("调起安装器失败", e);
             toast("无法调起安装器，请到下载目录手动安装");
         }
+    }
+
+    private static final int NOTIFY_UPDATE_READY = 3;
+
+    /** 后台下载完成时发可点击通知，点一下回到应用继续安装 */
+    private void notifyUpdateReady() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return;   // 未授权通知：回到应用时 onResume 仍会继续安装
+            }
+            String chId = "shanzai_update";
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(chId, "版本更新",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 3, open, flags);
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, chId);
+            else { b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT); }
+            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("新版本已下载完成")
+                    .setContentText("点一下打开闪载并安装新版本")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            nm.notify(NOTIFY_UPDATE_READY, b.build());
+        } catch (Exception e) {
+            logThrowable("发送更新完成通知失败", e);
+        }
+    }
+
+    private void cancelUpdateReadyNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIFY_UPDATE_READY);
+        } catch (Exception ignored) {}
     }
 
     // ---------------- 第一批新增：校验 / 重试 / 合并 / 清理 ----------------
@@ -3399,13 +3651,21 @@ public class MainActivity extends Activity {
             throw new IOException("文件长度校验失败：期望 " + t.size + " 字节，实际 " + len + " 字节");
         }
         if (t.size <= 0) t.size = len;   // 长度未知：以实收字节为准
-        String wantSha = pendingUpdateSha256;
-        if (wantSha != null && pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
-            String gotSha = sha256File(tmp);
-            if (!wantSha.equalsIgnoreCase(gotSha)) {
-                throw new IOException("自动更新安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + gotSha);
+        if (pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
+            // 1) 包自身校验：包名、包内 versionCode、签名证书指纹（HTML 回退无摘要时这是唯一完整性保障）
+            int pkgVc = verifyUpdateApk(tmp);
+            appendLog("自动更新：安装包校验通过（包名一致、包内 vc" + pkgVc + "、签名指纹匹配）");
+            // 2) GitHub API 提供的整包 SHA-256 摘要（仅 API 路径可用）
+            String wantSha = pendingUpdateSha256;
+            if (wantSha != null && !wantSha.isEmpty()) {
+                String gotSha = sha256File(tmp);
+                if (!wantSha.equalsIgnoreCase(gotSha)) {
+                    throw new IOException("自动更新安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + gotSha);
+                }
+                appendLog("自动更新：安装包 SHA-256 校验通过");
+            } else {
+                appendLog("自动更新：本次无可用 SHA-256 摘要（页面回退），已按包签名与版本信息校验");
             }
-            appendLog("自动更新：安装包 SHA-256 校验通过");
         }
         publishToDownloads(tmp, t.name, len);
         deleteTaskTemp(t);
