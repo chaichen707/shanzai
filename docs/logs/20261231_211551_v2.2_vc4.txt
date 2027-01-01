@@ -1,0 +1,26 @@
+=== 闪载 日志 ===
+版本: 2.2 (versionCode 4)
+设备: realme RMX3800
+Android: 17 (API 37)
+时间: 2026-12-31 21:15:51
+最近输入链接: https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk
+--- 日志开始 ---
+[21:12:23] 解析: https://github.com/moesnow/March7thAssistant
+[21:12:51] 解析: https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk
+[21:12:56] 解析: https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk
+[21:13:00] 开始下载 1 个文件，线程 8
+[21:13:02] ✘ shizuku-latest.apk 失败：文件不存在（HTTP 404）：链接可能已失效，请改用 Release 页面链接解析后选择文件
+[21:13:02] 下载失败 https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk: FatalHttpException 文件不存在（HTTP 404）：链接可能已失效，请改用 Release 页面链接解析后选择文件
+    at com.qwen.ghdownloader.MainActivity.checkFatalHttp(MainActivity.java:1529)
+    at com.qwen.ghdownloader.MainActivity.singleStream(MainActivity.java:1660)
+    at com.qwen.ghdownloader.MainActivity.downloadTask(MainActivity.java:1635)
+    at com.qwen.ghdownloader.MainActivity.access$52(MainActivity.java:1554)
+    at com.qwen.ghdownloader.MainActivity$22.run(MainActivity.java:1448)
+[21:13:08] ✘ shizuku-latest.apk 失败：文件不存在（HTTP 404）：链接可能已失效，请改用 Release 页面链接解析后选择文件
+[21:13:08] 下载失败 https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk: FatalHttpException 文件不存在（HTTP 404）：链接可能已失效，请改用 Release 页面链接解析后选择文件
+    at com.qwen.ghdownloader.MainActivity.checkFatalHttp(MainActivity.java:1529)
+    at com.qwen.ghdownloader.MainActivity.singleStream(MainActivity.java:1660)
+    at com.qwen.ghdownloader.MainActivity.downloadTask(MainActivity.java:1635)
+    at com.qwen.ghdownloader.MainActivity.access$52(MainActivity.java:1554)
+    at com.qwen.ghdownloader.MainActivity$22.run(MainActivity.java:1448)
+--- 日志结束 ---

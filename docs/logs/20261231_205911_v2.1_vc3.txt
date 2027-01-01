@@ -1,0 +1,23 @@
+=== 闪载 日志 ===
+版本: 2.1 (versionCode 3)
+设备: realme RMX3800
+Android: 17 (API 37)
+时间: 2026-12-31 20:59:11
+最近输入链接: https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk
+--- 日志开始 ---
+[20:58:28] 解析: https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk
+[20:58:39] 开始下载 1 个文件，线程 8
+[20:58:42] 单流重试(1/6) shizuku-latest.apk
+[20:58:44] 单流重试(2/6) shizuku-latest.apk
+[20:58:47] 单流重试(3/6) shizuku-latest.apk
+[20:58:51] 单流重试(4/6) shizuku-latest.apk
+[20:58:55] 单流重试(5/6) shizuku-latest.apk
+[20:59:01] 单流重试(6/6) shizuku-latest.apk
+[20:59:08] ✘ shizuku-latest.apk 失败：HTTP 404
+[20:59:08] 下载失败 https://github.com/RikkaApps/Shizuku/releases/latest/download/shizuku-latest.apk: IOException HTTP 404
+    at com.qwen.ghdownloader.MainActivity.singleStream(MainActivity.java:1635)
+    at com.qwen.ghdownloader.MainActivity.downloadTask(MainActivity.java:1611)
+    at com.qwen.ghdownloader.MainActivity.access$52(MainActivity.java:1531)
+    at com.qwen.ghdownloader.MainActivity$22.run(MainActivity.java:1448)
+    at java.util.concurrent.Executors$RunnableAdapter.call(Executors.java:520)
+--- 日志结束 ---

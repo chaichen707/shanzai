@@ -1,0 +1,44 @@
+=== 闪载 日志 ===
+版本: 2.4 (versionCode 10)
+设备: realme RMX3800
+Android: 17 (API 37)
+时间: 2027-01-01 10:49:09
+最近输入链接: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+--- 日志开始 ---
+[10:39:54] 收到 DeepSeek 分享，正在提取下载链接
+[10:39:55] 未能从分享链接提取到下载链接
+[10:40:16] 收到 DeepSeek 分享，正在提取下载链接
+[10:40:17] 未能从分享链接提取到下载链接
+[10:40:20] 日志已导出到下载目录: 闪载日志_20270101_104020.txt
+[10:40:36] 日志已导出到下载目录: 闪载日志_20270101_104036.txt
+[10:40:47] 日志已导出到下载目录: 闪载日志_20270101_104047.txt
+[10:43:37] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:37] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:38] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:38] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:39] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:39] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:40] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:40] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:43] 开始下载 1 个文件，线程 8
+[10:43:44] 校验通过并已发布: opvdbzr15hbhl1sa6d (9.6 KB)
+[10:43:44] ✔ opvdbzr15hbhl1sa6d 已保存到下载目录
+[10:45:38] 收到 DeepSeek 分享，正在提取下载链接
+[10:45:38] DeepSeek 诊断：HTTP=200，biz_code=0，code=0，响应前500字={"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"title":"Shared Conversation","messages":[{"message_id":19,"parent_id":18,"model":"","role":"USER","thinking_enabled":true,"ban_edit":false,"ban_regenerate":false,"status":"FINISHED","incomplete_message":null,"accumulated_token_usage":4472,"feedback":null,"inserted_at":1798771504.353,"search_enabled":true,"fragments":[{"id":1,"type":"REQUEST","content":"Deepseek里面这个转发聊天的这个是仅最后一条还是整条整个？"}],"has_pending_fragment":false,"auto_continue
+[10:45:38] DeepSeek 分享失败：未能从分享链接提取到下载链接（HTTP 200）
+[10:47:22] 解析: https://chat.deepseek.com/share/o97gsdugl9vfxy1ldw
+[10:47:22] 未发现文件链接，已把输入链接本身作为候选。
+[10:47:23] 解析: https://chat.deepseek.com/share/o97gsdugl9vfxy1ldw
+[10:47:23] 未发现文件链接，已把输入链接本身作为候选。
+[10:47:27] 开始下载 1 个文件，线程 8
+[10:47:28] 校验通过并已发布: o97gsdugl9vfxy1ldw (9.8 KB)
+[10:47:28] ✔ o97gsdugl9vfxy1ldw 已保存到下载目录
+[10:48:39] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:48:39] 未发现文件链接，已把输入链接本身作为候选。
+[10:48:41] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:48:41] 未发现文件链接，已把输入链接本身作为候选。
+[10:48:43] 开始下载 1 个文件，线程 8
+[10:48:43] 校验通过并已发布: guq9grq9tnq02h2qfo (9.7 KB)
+[10:48:43] ✔ guq9grq9tnq02h2qfo 已保存到下载目录
+[10:48:46] 日志已导出到下载目录: 闪载日志_20270101_104846.txt
+--- 日志结束 ---

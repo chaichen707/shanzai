@@ -1,0 +1,84 @@
+=== 闪载 日志 ===
+版本: 2.4 (versionCode 12)
+设备: realme RMX3800
+Android: 17 (API 37)
+时间: 2027-01-01 11:02:48
+最近输入链接: https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk
+--- 日志开始 ---
+[10:39:54] 收到 DeepSeek 分享，正在提取下载链接
+[10:39:55] 未能从分享链接提取到下载链接
+[10:40:16] 收到 DeepSeek 分享，正在提取下载链接
+[10:40:17] 未能从分享链接提取到下载链接
+[10:40:20] 日志已导出到下载目录: 闪载日志_20270101_104020.txt
+[10:40:36] 日志已导出到下载目录: 闪载日志_20270101_104036.txt
+[10:40:47] 日志已导出到下载目录: 闪载日志_20270101_104047.txt
+[10:43:37] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:37] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:38] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:38] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:39] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:39] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:40] 解析: https://chat.deepseek.com/share/opvdbzr15hbhl1sa6d
+[10:43:40] 未发现文件链接，已把输入链接本身作为候选。
+[10:43:43] 开始下载 1 个文件，线程 8
+[10:43:44] 校验通过并已发布: opvdbzr15hbhl1sa6d (9.6 KB)
+[10:43:44] ✔ opvdbzr15hbhl1sa6d 已保存到下载目录
+[10:45:38] 收到 DeepSeek 分享，正在提取下载链接
+[10:45:38] DeepSeek 诊断：HTTP=200，biz_code=0，code=0，响应前500字={"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"title":"Shared Conversation","messages":[{"message_id":19,"parent_id":18,"model":"","role":"USER","thinking_enabled":true,"ban_edit":false,"ban_regenerate":false,"status":"FINISHED","incomplete_message":null,"accumulated_token_usage":4472,"feedback":null,"inserted_at":1798771504.353,"search_enabled":true,"fragments":[{"id":1,"type":"REQUEST","content":"Deepseek里面这个转发聊天的这个是仅最后一条还是整条整个？"}],"has_pending_fragment":false,"auto_continue
+[10:45:38] DeepSeek 分享失败：未能从分享链接提取到下载链接（HTTP 200）
+[10:47:22] 解析: https://chat.deepseek.com/share/o97gsdugl9vfxy1ldw
+[10:47:22] 未发现文件链接，已把输入链接本身作为候选。
+[10:47:23] 解析: https://chat.deepseek.com/share/o97gsdugl9vfxy1ldw
+[10:47:23] 未发现文件链接，已把输入链接本身作为候选。
+[10:47:27] 开始下载 1 个文件，线程 8
+[10:47:28] 校验通过并已发布: o97gsdugl9vfxy1ldw (9.8 KB)
+[10:47:28] ✔ o97gsdugl9vfxy1ldw 已保存到下载目录
+[10:48:39] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:48:39] 未发现文件链接，已把输入链接本身作为候选。
+[10:48:41] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:48:41] 未发现文件链接，已把输入链接本身作为候选。
+[10:48:43] 开始下载 1 个文件，线程 8
+[10:48:43] 校验通过并已发布: guq9grq9tnq02h2qfo (9.7 KB)
+[10:48:43] ✔ guq9grq9tnq02h2qfo 已保存到下载目录
+[10:48:46] 日志已导出到下载目录: 闪载日志_20270101_104846.txt
+[10:49:09] 日志已导出到下载目录: 闪载日志_20270101_104909.txt
+[10:53:18] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:53:19] 未发现文件链接，已把输入链接本身作为候选。
+[10:53:19] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:53:19] 未发现文件链接，已把输入链接本身作为候选。
+[10:53:21] 解析: https://chat.deepseek.com/share/guq9grq9tnq02h2qfo
+[10:53:21] 未发现文件链接，已把输入链接本身作为候选。
+[10:55:53] 收到 DeepSeek 分享，正在提取下载链接
+[10:55:54] 剪贴板识别到 DeepSeek 分享链接
+[10:55:54] DeepSeek 解析：消息来源=data.biz_data.messages，消息总数=2
+[10:55:54] DeepSeek 消息[0] role=USER fragments类型=[REQUEST]
+[10:55:54] DeepSeek 消息[1] role=ASSISTANT fragments类型=[THINK,TOOL_SEARCH,THINK,TOOL_OPEN,TOOL_OPEN,TOOL_SEARCH,THINK,TOOL_OPEN,TOOL_OPEN,TOOL_SEARCH,THINK,RESPONSE]
+[10:55:54] DeepSeek 解析：片段文本拼接完成，REQUEST片段=1，RESPONSE片段=1，其他类型=11，有效文本片段=2，文本长度=581，拼接文本前500字=那个300兆的呢？ 你提到的“300兆”版本，是 **Winlator CN（Wine 11.15 版）**。它的特点正是集成了新版 Wine 和完整的中文支持，文件体积在 325 MB 左右[reference:0]。  ### 📥 下载直链  **https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk**  ### 🔍 下载后核对  *   **文件名称**：`Winlator_CN_Wine11_1.0.0.apk` *   **文件大小**：**325 MB**[reference:1] *   **SHA-256 校验值**：`abebb482206a06118feda8504a067894ffa7cf047d88d39d66b535caeedffdc0`[reference:2]  ### ⚠️ 安装前的重要区别  这个版本和之前给你的“11.3 简体中文轻量版”有一个关键区别：它的包名是 `com.winlator.cn`，*
+[10:55:54] DeepSeek 诊断：HTTP=200，biz_code=0，code=0，响应总长=23921字符，解析文本=581字符，前500字预览={"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"title":"Shared Conversation","messages":[{"message_id":25,"parent_id":24,"model":"","role":"USER","thinking_enabled":true,"ban_edit":false,"ban_regenerate":false,"status":"FINISHED","incomplete_message":null,"accumulated_token_usage":6723,"feedback":null,"inserted_at":1798772087.2099998,"search_enabled":true,"fragments":[{"id":1,"type":"REQUEST","content":"那个300兆的呢？"}],"has_pending_fragment":false,"auto_continue":false,"extra_sear
+[10:55:54] DeepSeek 链接：待扫描文本长度=581，正则匹配到 1 个原始URL=[https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk**]
+[10:55:54] DeepSeek 链接：过滤后保留 1 个=[https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk**]
+[10:55:54] 已从 DeepSeek 分享提取到下载链接，开始解析
+[10:55:54] 解析: https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_…
+[10:55:55] 解析失败 (https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk**): IOException HTTP 404
+    at com.qwen.ghdownloader.MainActivity.fetchText(MainActivity.java:1677)
+    at com.qwen.ghdownloader.MainActivity.access$37(MainActivity.java:1673)
+    at com.qwen.ghdownloader.MainActivity$25.run(MainActivity.java:1783)
+    at java.lang.Thread.run(Thread.java:1572)
+[10:56:07] 日志已导出到下载目录: 闪载日志_20270101_105607.txt
+[10:56:26] 日志已导出到下载目录: 闪载日志_20270101_105626.txt
+[10:58:27] 剪贴板文本提取到 1 个链接=[https://]
+[10:59:33] 收到 DeepSeek 分享，正在提取下载链接
+[10:59:34] 剪贴板识别到 DeepSeek 分享链接
+[10:59:34] DeepSeek 解析：消息来源=data.biz_data.messages，消息总数=2
+[10:59:34] DeepSeek 消息[0] role=USER fragments类型=[REQUEST]
+[10:59:34] DeepSeek 消息[1] role=ASSISTANT fragments类型=[THINK,TOOL_SEARCH,THINK,TOOL_OPEN,TOOL_OPEN,TOOL_SEARCH,THINK,TOOL_OPEN,TOOL_OPEN,TOOL_SEARCH,THINK,RESPONSE]
+[10:59:34] DeepSeek 解析：片段文本拼接完成，REQUEST片段=1，RESPONSE片段=1，其他类型=11，有效文本片段=2，文本长度=581，拼接文本前500字=那个300兆的呢？ 你提到的“300兆”版本，是 **Winlator CN（Wine 11.15 版）**。它的特点正是集成了新版 Wine 和完整的中文支持，文件体积在 325 MB 左右[reference:0]。  ### 📥 下载直链  **https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk**  ### 🔍 下载后核对  *   **文件名称**：`Winlator_CN_Wine11_1.0.0.apk` *   **文件大小**：**325 MB**[reference:1] *   **SHA-256 校验值**：`abebb482206a06118feda8504a067894ffa7cf047d88d39d66b535caeedffdc0`[reference:2]  ### ⚠️ 安装前的重要区别  这个版本和之前给你的“11.3 简体中文轻量版”有一个关键区别：它的包名是 `com.winlator.cn`，*
+[10:59:34] DeepSeek 诊断：HTTP=200，biz_code=0，code=0，响应总长=23921字符，解析文本=581字符，前500字预览={"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"title":"Shared Conversation","messages":[{"message_id":25,"parent_id":24,"model":"","role":"USER","thinking_enabled":true,"ban_edit":false,"ban_regenerate":false,"status":"FINISHED","incomplete_message":null,"accumulated_token_usage":6723,"feedback":null,"inserted_at":1798772087.2099998,"search_enabled":true,"fragments":[{"id":1,"type":"REQUEST","content":"那个300兆的呢？"}],"has_pending_fragment":false,"auto_continue":false,"extra_sear
+[10:59:34] DeepSeek 链接：待扫描文本长度=581，正则匹配到 1 个原始URL=[https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk]
+[10:59:34] DeepSeek 链接：过滤后保留 1 个=[https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_CN_Wine11_1.0.0.apk]
+[10:59:34] 已从 DeepSeek 分享提取到下载链接，开始解析
+[10:59:34] 解析: https://github.com/yuqingmiao2008/winlator-cn/releases/download/v1.0.0/Winlator_…
+[11:01:57] 开始下载 1 个文件，线程 8
+[11:01:58] 已将 Winlator_CN_Wine11_1.0.0.apk 自动匹配为 Winlator_CN_Wine11_1.0.0.apk
+[11:02:45] 单流重试(1/6) Winlator_CN_Wine11_1.0.0.apk @0 : Socket closed
+--- 日志结束 ---
