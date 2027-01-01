@@ -3053,14 +3053,12 @@ public class MainActivity extends Activity {
             HttpURLConnection conn = null;
             try {
                 long pos = t.pos[0];
-                // ⑨ 优先用缓存的最终 URL，省掉每轮重复 302；切源时已清空
-                String reqUrl = (t.finalUrl != null && t.finalUrl.startsWith("http")) ? t.finalUrl : url;
-                // ⑧ 续传（206）带 If-Range：ETag 优先，否则 Last-Modified；文件已变时服务器回 200，走下方重置逻辑
-                String ifRange = pos > 0 ? (!t.etag.isEmpty() ? t.etag : t.lastModified) : null;
-                conn = open(reqUrl, pos > 0 ? "bytes=" + pos + "-" : null, ifRange);
+                String openUrl = (!switched && t.finalUrl != null && !t.finalUrl.isEmpty()
+                        && url.equals(mirrorUrl)) ? t.finalUrl : url;
+                String ifRange = (!t.etag.isEmpty()) ? t.etag : t.lastModified;
+                conn = open(openUrl, pos > 0 ? "bytes=" + pos + "-" : null, ifRange);
                 int code = conn.getResponseCode();
                 noteValidators(t, conn);
-                try { t.finalUrl = conn.getURL().toString(); } catch (Exception ignored) {}
                 if (code == 200 && pos > 0) {
                     doneBytes.addAndGet(-pos);
                     pos = 0;
@@ -3120,7 +3118,7 @@ public class MainActivity extends Activity {
                     }
                 } else {
                     if (pos <= 0) throw new IOException("单流未读到任何数据");
-                    t.size = pos;   // 长度未知：以实际收到字节为准，至少保证 > 0
+                    t.size = pos;
                 }
                 return;
             } catch (FatalHttpException e) {
@@ -3132,7 +3130,7 @@ public class MainActivity extends Activity {
                     url = directUrl;
                     switched = true;
                     retry = 0;
-                    t.finalUrl = "";   // ⑨ 切源后清空缓存，重新走原始 URL
+                    t.finalUrl = "";
                     appendLog("单流切换直连: " + t.name);
                     continue;
                 }
@@ -3172,11 +3170,10 @@ public class MainActivity extends Activity {
                 HttpURLConnection conn = null;
                 try {
                     long from = t.pos[idx];
-                    // ⑨ 优先用缓存的最终 URL，省掉每块重复 302；切源时已清空
-                    String reqUrl = (t.finalUrl != null && t.finalUrl.startsWith("http")) ? t.finalUrl : url;
-                    // ⑧ 分块请求带 If-Range：ETag 优先，否则 Last-Modified；文件已变时服务器回 200，按不支持分块降级
-                    String ifRange = !t.etag.isEmpty() ? t.etag : t.lastModified;
-                    conn = open(reqUrl, "bytes=" + from + "-" + end, ifRange.isEmpty() ? null : ifRange);
+                    String openUrl = (!switched && t.finalUrl != null && !t.finalUrl.isEmpty()
+                            && url.equals(mirrorUrl)) ? t.finalUrl : url;
+                    String ifRange = (!t.etag.isEmpty()) ? t.etag : t.lastModified;
+                    conn = open(openUrl, "bytes=" + from + "-" + end, ifRange);
                     int code = conn.getResponseCode();
                     if (code == 200) throw new NoRangeException("服务器忽略Range");
                     if (code != 206) {
@@ -3185,7 +3182,6 @@ public class MainActivity extends Activity {
                     }
                     checkRangeStart(conn, from);
                     noteValidators(t, conn);
-                    try { t.finalUrl = conn.getURL().toString(); } catch (Exception ignored) {}
                     InputStream in = conn.getInputStream();
                     long got = 0;
                     try {
@@ -3207,8 +3203,7 @@ public class MainActivity extends Activity {
                         try { raf.getFD().sync(); } catch (Exception ignored) {}
                         try { in.close(); } catch (Exception ignored) {}
                     }
-                    if (t.pos[idx] > end) return;   // 本块完成
-                    // 服务器提前结束但没到本块末尾：算一次失败，走退避重试，绝不能直接重连热循环
+                    if (t.pos[idx] > end) return;
                     throw new IOException("分块数据不完整（块" + (idx + 1) + " 还剩 "
                             + (end - t.pos[idx] + 1) + " 字节，本次收到 " + got + "）");
                 } catch (NoRangeException e) {
@@ -3222,7 +3217,7 @@ public class MainActivity extends Activity {
                         url = directUrl;
                         switched = true;
                         retry = 0;
-                        t.finalUrl = "";   // ⑨ 切源后清空缓存，重新走原始 URL
+                        t.finalUrl = "";
                         appendLog("分块切换直连: " + t.name + " 块" + (idx + 1));
                         continue;
                     }
