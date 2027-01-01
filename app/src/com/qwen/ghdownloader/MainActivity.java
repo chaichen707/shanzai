@@ -77,11 +77,13 @@ import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -105,6 +107,7 @@ public class MainActivity extends Activity {
 
     private EditText urlInput, mirrorInput;
     private Switch mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck, autoUpdateCheck;
+    private Switch autoMirrorCheck, autoThreadsCheck;   // 自动镜像测速 / 自适应线程
     private Button parseBtn, pasteBtn, downloadBtn, pauseBtn, cancelBtn, retryFailedBtn,
             selectAllBtn, clearHistoryBtn, exportLogBtn;
     private Spinner threadSpinner, limitSpinner;
@@ -173,8 +176,12 @@ public class MainActivity extends Activity {
     private int sessionThreads = 8;
     private boolean sessionMirrorOn = false;
     private String sessionMirrorPrefix = "";
+    private boolean sessionAutoMirror = true;      // 自动镜像测速（手动镜像未开时生效）
+    private boolean sessionAutoThreads = true;     // 自适应线程（按实测吞吐定线程数）
     private long sessionLimit = 0;
     private Throttle throttle = new Throttle(0);
+    // 测速缓存：key=完整镜像 URL，value=吞吐(B/s)；-2 表示本次会话已测失败
+    private final Map<String, Long> mirrorSpeedCache = new HashMap<>();
 
     private ExecutorService pool;
     private volatile boolean cancelled = false;
@@ -249,6 +256,19 @@ public class MainActivity extends Activity {
     };
 
     private static final long[] LIMITS = {0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024};
+
+    // ---------------- 自动镜像测速 / 自适应线程 ----------------
+    /** 自动镜像前缀池：国内常用 gh-proxy 前缀，逐个测速选最快 */
+    private static final String[] AUTO_MIRROR_PREFIXES = {
+            "https://ghfast.top/",
+            "https://gh-proxy.com/",
+            "https://ghproxy.net/",
+            "https://mirror.ghproxy.com/",
+            "https://ghps.cc/"
+    };
+    private static final long MIN_MULTI_SIZE = 8L * 1024 * 1024;   // 8MB 以下自动单流
+    private static final int PROBE_BYTES = 256 * 1024;             // 测速探测字节（256KB）
+    private static final int MAX_AUTO_THREADS = 32;                // 自适应线程硬上限
 
     /** 第一批：单流/分块统一最大重试次数（与原版本说明一致：6 次），指数退避 + 随机抖动 */
     private static final int MAX_RETRY = 6;
@@ -1574,6 +1594,20 @@ public class MainActivity extends Activity {
         dCard1.addView(rowThreads);
         this.rowThreads = rowThreads;
 
+        autoThreadsCheck = new Switch(this);
+        tintSwitch(autoThreadsCheck);
+        autoThreadsCheck.setText("自适应线程（按实测网速自动定线程数，小文件单流）");
+        autoThreadsCheck.setTextSize(12);
+        autoThreadsCheck.setTextColor(COL_CHECK_TEXT);
+        autoThreadsCheck.setPadding(0, dp(4), 0, 0);
+        autoThreadsCheck.setChecked(prefs().getBoolean("auto_threads", true));
+        autoThreadsCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                prefs().edit().putBoolean("auto_threads", autoThreadsCheck.isChecked()).apply();
+            }
+        });
+        dCard1.addView(autoThreadsCheck);
+
         LinearLayout rowLimit = new LinearLayout(this);
         rowLimit.setOrientation(LinearLayout.HORIZONTAL);
         rowLimit.setGravity(Gravity.CENTER_VERTICAL);
@@ -1599,6 +1633,20 @@ public class MainActivity extends Activity {
         wifiCheck.setTextSize(12);
         wifiCheck.setTextColor(COL_CHECK_TEXT);
         dCard1.addView(wifiCheck);
+
+        autoMirrorCheck = new Switch(this);
+        tintSwitch(autoMirrorCheck);
+        autoMirrorCheck.setText("自动镜像测速（下载 GitHub 资产时自动选最快通道）");
+        autoMirrorCheck.setTextSize(12);
+        autoMirrorCheck.setTextColor(COL_CHECK_TEXT);
+        autoMirrorCheck.setPadding(0, dp(4), 0, 0);
+        autoMirrorCheck.setChecked(prefs().getBoolean("auto_mirror", true));
+        autoMirrorCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                prefs().edit().putBoolean("auto_mirror", autoMirrorCheck.isChecked()).apply();
+            }
+        });
+        dCard1.addView(autoMirrorCheck);
 
         mirrorCheck = new Switch(this);
         tintSwitch(mirrorCheck);
@@ -3260,15 +3308,117 @@ public class MainActivity extends Activity {
     private String applyMirror(String url, boolean enabled, String prefix) {
         if (!enabled || prefix == null || prefix.trim().isEmpty()) return url;
         String p = prefix.trim();
-        String l = lower(url);
-        if (l.startsWith("https://github.com/")
-                || l.startsWith("https://raw.githubusercontent.com/")
-                || l.startsWith("https://codeload.github.com/")
-                || l.startsWith("https://objects.githubusercontent.com/")
-                || l.startsWith("https://release-assets.githubusercontent.com/")) {
+        if (isGithubAsset(url)) {
             return p + (p.endsWith("/") ? "" : "/") + url;
         }
         return url;
+    }
+
+    /** 是否为 GitHub 托管资产（可被 gh-proxy 前缀加速） */
+    private static boolean isGithubAsset(String url) {
+        if (url == null) return false;
+        String l = lower(url);
+        return l.startsWith("https://github.com/")
+                || l.startsWith("https://raw.githubusercontent.com/")
+                || l.startsWith("https://codeload.github.com/")
+                || l.startsWith("https://objects.githubusercontent.com/")
+                || l.startsWith("https://release-assets.githubusercontent.com/");
+    }
+
+    /** 提取镜像前缀 host 用于日志展示 */
+    private static String hostOf(String url) {
+        try { return new URL(url).getHost(); } catch (Exception e) { return url; }
+    }
+
+    /**
+     * 测速：短超时下载 PROBE_BYTES 字节，返回吞吐（B/s）；失败返回 -1。
+     * 专用于镜像测速/自适应线程探测，超时比正式下载更短，避免拖慢启动。
+     */
+    private long measureSpeed(String urlStr) {
+        HttpURLConnection c = null;
+        try {
+            URL url = new URL(urlStr);
+            c = (HttpURLConnection) url.openConnection();
+            c.setInstanceFollowRedirects(true);
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(8000);
+            c.setRequestProperty("User-Agent", UA);
+            c.setRequestProperty("Accept", "*/*");
+            c.setRequestProperty("Range", "bytes=0-" + (PROBE_BYTES - 1));
+            int code = c.getResponseCode();
+            if (code != 206 && code != 200) return -1;
+            InputStream in = c.getInputStream();
+            long t0 = System.nanoTime();
+            byte[] buf = new byte[8192];
+            int got = 0, n;
+            while (got < PROBE_BYTES && (n = in.read(buf, 0, Math.min(buf.length, PROBE_BYTES - got))) > 0) {
+                got += n;
+            }
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            try { in.close(); } catch (Exception ignored) {}
+            if (got <= 0 || ms <= 0) return -1;
+            return got * 1000L / ms;
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 自动测速选最快镜像：返回最快通道完整 URL；全部失败返回 null */
+    private String pickFastestMirror(String url) {
+        if (!isGithubAsset(url)) return null;
+        String best = null;
+        long bestSpeed = -1;
+        for (String p : AUTO_MIRROR_PREFIXES) {
+            String m = p + (p.endsWith("/") ? "" : "/") + url;
+            Long cached = mirrorSpeedCache.get(m);
+            if (cached != null && cached == -2L) continue;   // 本会话已失败，跳过
+            long sp = (cached != null && cached > 0) ? cached : measureSpeed(m);
+            if (sp <= 0) { mirrorSpeedCache.put(m, -2L); continue; }
+            mirrorSpeedCache.put(m, sp);
+            if (sp > bestSpeed) { bestSpeed = sp; best = m; }
+        }
+        return best;
+    }
+
+    /** 自适应线程：按实测单连接吞吐 + 文件大小定线程数，返回 1~MAX_AUTO_THREADS */
+    private int pickThreadsByProbe(Task t, String mirrorUrl, String directUrl) {
+        long size = t.size;
+        if (size > 0 && size < MIN_MULTI_SIZE) {
+            appendLog("文件较小(" + human(size) + ")，自动单流: " + t.name);
+            return 1;
+        }
+        long speed = -1;
+        Long cached = mirrorSpeedCache.get(mirrorUrl);
+        if (cached != null && cached > 0) {
+            speed = cached;
+        } else {
+            speed = measureSpeed(mirrorUrl);
+            if (speed <= 0 && !mirrorUrl.equals(directUrl)) speed = measureSpeed(directUrl);
+            if (speed > 0) mirrorSpeedCache.put(mirrorUrl, speed);
+        }
+        int th;
+        if (speed <= 0) {
+            // 测速失败：直连按用户设置，镜像保守降并发
+            th = mirrorUrl.equals(directUrl) ? Math.max(4, sessionThreads) : 4;
+            appendLog("测速失败，退回默认线程 " + th + ": " + t.name);
+        } else if (speed < 100 * 1024) {
+            th = 16;
+        } else if (speed < 512 * 1024) {
+            th = 12;
+        } else if (speed < 2 * 1024 * 1024) {
+            th = 8;
+        } else {
+            th = 4;
+        }
+        th = Math.max(1, Math.min(MAX_AUTO_THREADS, th));
+        // 镜像通道本身并发脆弱，适度压上限
+        if (!mirrorUrl.equals(directUrl) && th > 8) th = 8;
+        if (speed > 0) {
+            appendLog("实测单连接 " + human(speed) + "/s，自适应线程 " + th + ": " + t.name);
+        }
+        return th;
     }
 
     private boolean isWifi() {
@@ -3328,6 +3478,8 @@ public class MainActivity extends Activity {
         sessionThreads = Integer.parseInt((String) threadSpinner.getSelectedItem());
         sessionMirrorOn = mirrorCheck.isChecked();
         sessionMirrorPrefix = mirrorInput.getText().toString();
+        sessionAutoMirror = autoMirrorCheck.isChecked();
+        sessionAutoThreads = autoThreadsCheck.isChecked();
         sessionLimit = LIMITS[limitSpinner.getSelectedItemPosition()];
 
         autoFilledInput = null;
@@ -3949,8 +4101,22 @@ public class MainActivity extends Activity {
 
     private void downloadTaskInner(Task t) throws Exception {
         t.generation++;
-        String mirrorUrl = applyMirror(t.url, sessionMirrorOn, sessionMirrorPrefix);
         final String directUrl = t.url;
+        // 源选择优先级：手动镜像 > 自动镜像测速 > 直连
+        String mirrorUrl;
+        if (sessionMirrorOn) {
+            mirrorUrl = applyMirror(directUrl, true, sessionMirrorPrefix);
+        } else if (sessionAutoMirror && isGithubAsset(directUrl)) {
+            String auto = pickFastestMirror(directUrl);
+            if (auto != null) {
+                mirrorUrl = auto;
+                appendLog("自动镜像测速选中最快通道 " + hostOf(auto) + ": " + t.name);
+            } else {
+                mirrorUrl = directUrl;
+            }
+        } else {
+            mirrorUrl = directUrl;
+        }
 
         SourceInfo infoM = probe(mirrorUrl);
         SourceInfo infoD = null;
@@ -4019,10 +4185,15 @@ public class MainActivity extends Activity {
             }
         }
 
-        int effThreads = sessionThreads;
-        if (!mirrorUrl.equals(directUrl) && effThreads > 4) {
-            effThreads = 4;
-            appendLog("镜像模式并发降为4，减少被断流: " + t.name);
+        int effThreads;
+        if (sessionAutoThreads) {
+            effThreads = pickThreadsByProbe(t, mirrorUrl, directUrl);
+        } else {
+            effThreads = sessionThreads;
+            if (!mirrorUrl.equals(directUrl) && effThreads > 4) {
+                effThreads = 4;
+                appendLog("镜像模式并发降为4，减少被断流: " + t.name);
+            }
         }
         if (rangeOk && t.chunks() == 1 && effThreads > 1 && t.pos[0] == 0) {
             t.pos = new long[effThreads];
