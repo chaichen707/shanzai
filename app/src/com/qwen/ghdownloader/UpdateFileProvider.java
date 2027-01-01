@@ -21,17 +21,42 @@ public class UpdateFileProvider extends ContentProvider {
 
     public static final String AUTHORITY = "com.qwen.ghdownloader.updatefile";
 
+    /** P1-2：支持 Download 下的相对子路径（如 ShanzaiAutoUpdate/xxx.apk），兼容 Android 9 及以下 */
     public static Uri uriFor(File file) {
+        try {
+            File root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            String rootPath = root.getCanonicalPath();
+            String filePath = file.getCanonicalPath();
+            if (filePath.startsWith(rootPath + File.separator)) {
+                String rel = filePath.substring(rootPath.length() + 1).replace(File.separatorChar, '/');
+                return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(rel));
+            }
+        } catch (Exception ignored) {}
         return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(file.getName()));
     }
 
     private File fileFor(Uri uri) {
-        String seg = uri == null ? null : uri.getLastPathSegment();
-        if (seg == null) return null;
-        String name = Uri.decode(seg);
-        if (name.isEmpty() || name.contains("/") || name.contains("\\") || name.contains("..")) return null;
-        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        return new File(dir, name);
+        if (uri == null) return null;
+        String path = uri.getPath();   // 已由 Uri 解码一次，勿再次 decode
+        if (path == null) return null;
+        while (path.startsWith("/")) path = path.substring(1);
+        if (path.isEmpty()) return null;
+        String[] parts = path.split("/", -1);
+        File root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File cur = root;
+        for (String seg : parts) {
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)
+                    || seg.contains("/") || seg.contains("\\")) return null;
+            cur = new File(cur, seg);
+        }
+        try {
+            String rootCanon = root.getCanonicalPath();
+            String curCanon = cur.getCanonicalPath();
+            if (!curCanon.startsWith(rootCanon + File.separator)) return null;
+        } catch (Exception e) {
+            return null;
+        }
+        return cur;
     }
 
     @Override public boolean onCreate() { return true; }

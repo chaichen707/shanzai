@@ -157,6 +157,10 @@ public class MainActivity extends Activity {
         long lastCheck = 0;
         String state = "未配置";
         String error = "";
+        // P0-1：发现新版后的待提交基线快照；下载成功（或确认内容相同）后才一次性写回正式基线
+        String pendingName = "", pendingUrl = "", pendingTag = "";
+        String pendingEtag = "", pendingLm = "";
+        long pendingLen = -1;
         volatile boolean busy = false;     // 同一订阅同时只跑一个检查/下载
     }
 
@@ -402,13 +406,17 @@ public class MainActivity extends Activity {
     /** 下载任务：status 0=未完成 1=完成 2=失败；pos 为每块下一个待写字节 */
     private static class Task {
         String url; String name; long size; int status; boolean rangeOk; long[] pos;
-        String etag = "";
-        String lastModified = "";
-        String finalUrl = "";      // ⑨ 重定向后的最终 URL，空表示未缓存
+        volatile String etag = "";
+        volatile String lastModified = "";
+        volatile String finalUrl = "";      // ⑨ 重定向后的最终 URL，空表示未缓存
         volatile int generation;
         volatile boolean aborted;
         volatile boolean releaseRetryDone;
-        int connFailCount;                 // 连续失败计数：到 3 提示开镜像（Issue #18），不持久化
+        volatile int connFailCount;         // 连续失败计数：到 3 提示开镜像（Issue #18），不持久化
+        synchronized void clearValidators() {
+            finalUrl = ""; etag = ""; lastModified = "";
+        }
+        synchronized int bumpConnFail() { return ++connFailCount; }
         int chunks() { return pos.length; }
         long start(int i) { return i * size / pos.length; }
         long end(int i) { return i == pos.length - 1 ? size - 1 : (i + 1) * size / pos.length - 1; }
@@ -495,8 +503,9 @@ public class MainActivity extends Activity {
     }
 
     private void handleShareIntent(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())
-                || !"text/plain".equals(intent.getType())) return;
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        String mime = intent.getType();
+        if (mime != null && !"text/plain".equals(mime)) return;
         String text = intent.getStringExtra(Intent.EXTRA_TEXT);
         if (text == null || text.trim().isEmpty()) return;
         launchedFromShare = true;
@@ -2135,6 +2144,7 @@ public class MainActivity extends Activity {
                 return;
             }
             startService(new Intent(this, FloatBallService.class));
+            FloatBallService.setAppForeground(true);   // P2-1：开启瞬间不盖在当前页面
             prefs().edit().putBoolean("float", true).apply();
             appendLog("悬浮球入口已开启");
         } else {
@@ -2263,9 +2273,30 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != 1) return;
         boolean granted = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        // P2-2：通知权限回调（code 2 来自 startDownload，code 3 来自 toggleNotifyEntry）
+        if (requestCode == 2 || requestCode == 3) {
+            if (requestCode == 3) {
+                if (granted) {
+                    setEntryNotification(true);
+                    appendLog("通知栏权限已授予，常驻入口已启用");
+                } else {
+                    notifyEntryCheck.setChecked(false);
+                    prefs().edit().putBoolean("notify", false).apply();
+                    toast("未授予通知权限，常驻入口保持关闭");
+                }
+                return;
+            }
+            if (!granted) {
+                if (pendingUpdateInfo != null) {
+                    pendingUpdateInfo = null;
+                    appendLog("自动更新：未授予通知权限，跳过本次自动更新");
+                }
+                return;
+            }
+        }
+        if (requestCode != 1) return;
         if (!granted) {
             if (pendingUpdateInfo != null) {
                 pendingUpdateInfo = null;
@@ -2311,13 +2342,48 @@ public class MainActivity extends Activity {
             recentLogs.add(line);
             while (recentLogs.size() > 400) recentLogs.remove(0);
             try {
-                FileOutputStream out = new FileOutputStream(logFile(), true);
+                File lf = logFile();
+                FileOutputStream out = new FileOutputStream(lf, true);
                 out.write((line + "\n").getBytes("UTF-8"));
                 out.close();
+                // P1-4：磁盘日志限幅，超过 512KB 保留尾部约 256KB（按行切，避免半行乱码）
+                if (lf.length() > 512 * 1024) {
+                    byte[] all = new byte[(int) lf.length()];
+                    FileInputStream fin = new FileInputStream(lf);
+                    int off = 0;
+                    while (off < all.length) {
+                        int r = fin.read(all, off, all.length - off);
+                        if (r <= 0) break;
+                        off += r;
+                    }
+                    fin.close();
+                    int start = Math.max(0, all.length - 256 * 1024);
+                    int limit = Math.min(all.length, start + 64 * 1024);
+                    int nl = -1;
+                    for (int i = start; i < limit; i++) {
+                        if (all[i] == '\n') { nl = i; break; }
+                    }
+                    if (nl >= 0) start = nl + 1;
+                    FileOutputStream trunc = new FileOutputStream(lf);
+                    trunc.write(all, start, all.length - start);
+                    trunc.close();
+                }
             } catch (Exception ignored) {}
         }
         ui.post(new Runnable() {
-            @Override public void run() { logText.append(line + "\n"); }
+            @Override public void run() {
+                if (logText == null) return;
+                logText.append(line + "\n");
+                // P1-4：TextView 文本同样限幅，避免长运行内存持续膨胀
+                try {
+                    if (logText.getLineCount() > 400) {
+                        int cut = logText.getLayout().getLineStart(logText.getLineCount() - 400);
+                        if (cut > 0 && logText.getText() instanceof android.text.Editable) {
+                            ((android.text.Editable) logText.getText()).delete(0, cut);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         });
     }
 
@@ -2453,6 +2519,12 @@ public class MainActivity extends Activity {
         if (t == null) return;
         t = t.trim();
         if (t.isEmpty() || t.equals(lastClipboardHandled)) return;
+        // P1-7：用户自己输入的内容不被剪贴板覆盖（也不弹分享解析打断）
+        String inBox = urlInput.getText().toString().trim();
+        if (!inBox.isEmpty() && (autoFilledInput == null || !autoFilledInput.equals(inBox))) {
+            lastClipboardHandled = t;
+            return;
+        }
 
         // 剪贴板是 DeepSeek 分享链接：走现有分享解析流程
         Matcher dm = DEEPSEEK_SHARE_PATTERN.matcher(t);
@@ -2683,16 +2755,18 @@ public class MainActivity extends Activity {
             sb.append(sessionThreads).append('\t').append(sessionMirrorOn ? 1 : 0).append('\t')
                     .append(sessionMirrorPrefix).append('\t').append(sessionLimit).append('\n');
             for (Task t : tasks) {
-                sb.append(t.url).append('\t').append(t.name).append('\t').append(t.size).append('\t')
-                        .append(t.status).append('\t').append(t.rangeOk ? 1 : 0).append('\t');
-                for (int i = 0; i < t.pos.length; i++) {
-                    if (i > 0) sb.append(',');
-                    sb.append(t.pos[i]);
+                synchronized (t) {
+                    sb.append(t.url).append('\t').append(t.name).append('\t').append(t.size).append('\t')
+                            .append(t.status).append('\t').append(t.rangeOk ? 1 : 0).append('\t');
+                    for (int i = 0; i < t.pos.length; i++) {
+                        if (i > 0) sb.append(',');
+                        sb.append(t.pos[i]);
+                    }
+                    sb.append('\t').append(t.etag == null ? "" : t.etag)
+                            .append('\t').append(t.lastModified == null ? "" : t.lastModified)
+                            .append('\t').append(t.finalUrl == null ? "" : t.finalUrl);
+                    sb.append('\n');
                 }
-                sb.append('\t').append(t.etag == null ? "" : t.etag)
-                        .append('\t').append(t.lastModified == null ? "" : t.lastModified)
-                        .append('\t').append(t.finalUrl == null ? "" : t.finalUrl);
-                sb.append('\n');
             }
             FileOutputStream out = new FileOutputStream(sessionFile());
             out.write(sb.toString().getBytes("UTF-8"));
@@ -3740,6 +3814,8 @@ public class MainActivity extends Activity {
                 else if (a.size == max && max > 0) tie = true;
             }
             if (best != null && max > 0 && !tie) return best;
+            // P2-6：HTML 回退等 size 未知（-1）场景退化为取第一个候选，而非必然抛错
+            if (max <= 0 && !cands.isEmpty()) return cands.get(0);
         }
         throw new IOException("未找到与 " + req + " 对应的唯一资产，请改用 Release 页面链接解析选择；候选：" + assetNames(cands));
     }
@@ -3868,6 +3944,7 @@ public class MainActivity extends Activity {
         boolean rangeOk = infoM != null && infoM.acceptRanges && size > 0 && consistent;
         if (size > 0 && t.size > 0 && size != t.size) {
             long old = t.size;
+            doneBytes.addAndGet(-t.downloaded());   // Issue #12：长度变更重下时同步扣减进度
             t.size = size;
             t.resetPos();
             t.etag = "";
@@ -3883,6 +3960,21 @@ public class MainActivity extends Activity {
         t.rangeOk = rangeOk;
         if (infoM != null && infoM.finalUrl != null && !infoM.finalUrl.isEmpty()) {
             t.finalUrl = infoM.finalUrl;
+        }
+        // P1-9：把 probe 得到的 ETag/Last-Modified 写入 Task，避免会话恢复后 If-Range 为空
+        if (infoM != null) {
+            if (!t.etag.isEmpty() && !infoM.etag.isEmpty() && !t.etag.equals(infoM.etag)) {
+                appendLog("源文件 ETag 已变化，重下: " + t.name);
+                doneBytes.addAndGet(-t.downloaded());
+                t.clearValidators();
+                t.resetPos();
+                deleteTaskTemp(t);
+            } else {
+                if (t.etag.isEmpty() && !infoM.etag.isEmpty()) t.etag = infoM.etag;
+                if (t.lastModified.isEmpty() && !infoM.lastModified.isEmpty()) {
+                    t.lastModified = infoM.lastModified;
+                }
+            }
         }
 
         if (t.size > 0) {
@@ -4084,10 +4176,16 @@ public class MainActivity extends Activity {
                         url = directUrl;
                         switched = true;
                         retry = 0;
-                        t.finalUrl = "";
-                        t.etag = "";
-                        t.lastModified = "";
+                        t.clearValidators();
                         appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，切换直连: " + t.name);
+                        continue;
+                    }
+                    // P1-1 / Issue #1：直连模式缓存签名 URL 过期，清缓存后重走原始 URL
+                    if (t.finalUrl != null && !t.finalUrl.isEmpty() && retry < MAX_RETRY) {
+                        t.clearValidators();
+                        retry++;
+                        appendLog("缓存地址失效(HTTP " + e.httpCode + ")，清空缓存重试(" + retry + "/" + MAX_RETRY + "): " + t.name);
+                        if (!backoffSleep(t, retry)) return;
                         continue;
                     }
                 }
@@ -4095,26 +4193,16 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 if (isChunkStopped(t, gen)) return;
                 retry++;
-                t.connFailCount++;
-                if (t.connFailCount == 3 && !sessionMirrorOn) {
+                int fails = t.bumpConnFail();
+                if (fails == 3 && !sessionMirrorOn) {
                     appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
                 }
                 if (!switched && retry >= 2 && !url.equals(directUrl)) {
                     url = directUrl;
                     switched = true;
                     retry = 0;
-                    t.finalUrl = "";
-                    t.etag = "";
-                    t.lastModified = "";
+                    t.clearValidators();
                     appendLog("单流切换直连: " + t.name);
-                    continue;
-                }
-                if (retry <= MAX_RETRY && (e.getMessage() != null)
-                        && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))
-                        && t.finalUrl != null && !t.finalUrl.isEmpty()) {
-                    // Issue #1：CDN 签名 URL 过期——清缓存重走原始 URL，重试计数照常递增防死循环
-                    t.finalUrl = "";
-                    appendLog("缓存地址失效(HTTP 403/410)，清空缓存重试(" + retry + "/" + MAX_RETRY + "): " + t.name);
                     continue;
                 }
                 if (retry > MAX_RETRY) {
@@ -4198,10 +4286,17 @@ public class MainActivity extends Activity {
                             url = directUrl;
                             switched = true;
                             retry = 0;
-                            t.finalUrl = "";
-                            t.etag = "";
-                            t.lastModified = "";
+                            t.clearValidators();
                             appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，分块切换直连: " + t.name + " 块" + (idx + 1));
+                            continue;
+                        }
+                        // P1-1 / Issue #1：直连模式缓存签名 URL 过期，清缓存重走原始 URL
+                        if (t.finalUrl != null && !t.finalUrl.isEmpty() && retry < MAX_RETRY) {
+                            t.clearValidators();
+                            retry++;
+                            appendLog("缓存地址失效(HTTP " + e.httpCode + ")，清空缓存重试(" + retry + "/" + MAX_RETRY + "): "
+                                    + t.name + " 块" + (idx + 1));
+                            if (!backoffSleep(t, retry)) return;
                             continue;
                         }
                     }
@@ -4209,27 +4304,16 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     if (isChunkStopped(t, gen)) return;
                     retry++;
-                    t.connFailCount++;
-                    if (t.connFailCount == 3 && !sessionMirrorOn) {
+                    int fails = t.bumpConnFail();
+                    if (fails == 3 && !sessionMirrorOn) {
                         appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
                     }
                     if (!switched && retry >= 2 && !url.equals(directUrl)) {
                         url = directUrl;
                         switched = true;
                         retry = 0;
-                        t.finalUrl = "";
-                        t.etag = "";
-                        t.lastModified = "";
+                        t.clearValidators();
                         appendLog("分块切换直连: " + t.name + " 块" + (idx + 1));
-                        continue;
-                    }
-                    if (retry <= MAX_RETRY && (e.getMessage() != null)
-                            && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))
-                            && t.finalUrl != null && !t.finalUrl.isEmpty()) {
-                        // Issue #1：CDN 签名 URL 过期——清缓存重走原始 URL
-                        t.finalUrl = "";
-                        appendLog("缓存地址失效(HTTP 403/410)，清空缓存重试(" + retry + "/" + MAX_RETRY + "): "
-                                + t.name + " 块" + (idx + 1));
                         continue;
                     }
                     if (retry > MAX_RETRY) {
@@ -4323,7 +4407,8 @@ public class MainActivity extends Activity {
 
     private String uniqueName(String name) {
         int dot = name.lastIndexOf('.');
-        String stamp = String.valueOf(System.currentTimeMillis() % 100000);
+        String stamp = String.valueOf(System.currentTimeMillis()) + "_"
+                + Integer.toHexString((int) (Math.random() * 0xFFFFFF));
         if (dot > 0) return name.substring(0, dot) + "_" + stamp + name.substring(dot);
         return name + "_" + stamp;
     }
@@ -4692,6 +4777,12 @@ public class MainActivity extends Activity {
             pendingUpdateTag = null;
             updateSkip("下载未能启动（可能缺少权限或被其他任务占用）");
         } else {
+            // P0-2：自动更新不留自身 URL 在输入框，否则下次启动会判定「用户内容」永久跳过自动更新
+            urlInput.setText("");
+            candidates.clear();
+            checkBoxes.clear();
+            resultList.removeAllViews();
+            autoFilledInput = null;
             toast("发现新版本 " + info.tag + "，正在自动下载");
         }
     }
@@ -4890,6 +4981,12 @@ public class MainActivity extends Activity {
                 s.lastCheck = o.optLong("lastCheck", 0);
                 s.state = o.optString("state", "未配置");
                 s.error = o.optString("error", "");
+                s.pendingName = o.optString("pendingName", "");
+                s.pendingUrl = o.optString("pendingUrl", "");
+                s.pendingTag = o.optString("pendingTag", "");
+                s.pendingEtag = o.optString("pendingEtag", "");
+                s.pendingLm = o.optString("pendingLm", "");
+                s.pendingLen = o.optLong("pendingLen", -1);
                 subscriptions.add(s);
             }
         } catch (Exception e) {
@@ -4901,10 +4998,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveSubscriptions() {
+    /** P1-3：加锁 + 临时文件原子替换，避免 subPool 多线程与主线程并发写坏配置 */
+    private synchronized void saveSubscriptions() {
+        File target = subFile();
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        FileOutputStream out = null;
         try {
             JSONArray arr = new JSONArray();
-            for (Subscription s : subscriptions) {
+            for (Subscription s : new ArrayList<>(subscriptions)) {
                 JSONObject o = new JSONObject();
                 o.put("id", s.id);
                 o.put("name", s.name);
@@ -4926,12 +5027,28 @@ public class MainActivity extends Activity {
                 o.put("lastCheck", s.lastCheck);
                 o.put("state", s.state);
                 o.put("error", s.error);
+                o.put("pendingName", s.pendingName);
+                o.put("pendingUrl", s.pendingUrl);
+                o.put("pendingTag", s.pendingTag);
+                o.put("pendingEtag", s.pendingEtag);
+                o.put("pendingLm", s.pendingLm);
+                o.put("pendingLen", s.pendingLen);
                 arr.put(o);
             }
-            FileOutputStream out = new FileOutputStream(subFile());
+            out = new FileOutputStream(tmp);
             out.write(arr.toString(2).getBytes("UTF-8"));
+            out.flush();
+            out.getFD().sync();
             out.close();
-        } catch (Exception ignored) {}
+            out = null;
+            if (!tmp.renameTo(target)) {
+                target.delete();
+                if (!tmp.renameTo(target)) throw new IOException("订阅配置重命名失败");
+            }
+        } catch (Exception ignored) {
+            if (out != null) try { out.close(); } catch (Exception e) {}
+            tmp.delete();
+        }
     }
 
     private Subscription subById(long id) {
@@ -5062,15 +5179,19 @@ public class MainActivity extends Activity {
                     || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
                     || (newLen > 0 && s.length > 0 && newLen != s.length);
             if (!changed) {
+                clearSubPending(s);
                 setSubState(s, "已是最新", "");
                 if (manual) toast("[" + s.name + "] 已是最新");
                 return;
             }
-            if (!hasBaseline) {
-                // 首次配置：只记录基线；默认自动下载一次（autoDownload）
-                s.assetName = newName; s.assetUrl = newUrl; s.tag = newTag;
-                s.etag = newEtag; s.lastModified = newLm; s.length = newLen;
-            } else {
+            // P0-1：发现新版先写待提交快照，下载成功（或确认内容一致）后才提交正式基线
+            s.pendingName = sanitizeName(newName);
+            s.pendingUrl = newUrl;
+            s.pendingTag = newTag;
+            s.pendingEtag = newEtag;
+            s.pendingLm = newLm;
+            s.pendingLen = newLen;
+            if (hasBaseline) {
                 appendLog("订阅[" + s.name + "] 发现新版本："
                         + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
             }
@@ -5092,17 +5213,45 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void clearSubPending(Subscription s) {
+        s.pendingName = ""; s.pendingUrl = ""; s.pendingTag = "";
+        s.pendingEtag = ""; s.pendingLm = ""; s.pendingLen = -1;
+    }
+
+    /** P0-1：下载成功或确认内容一致后，一次性提交新基线并清空待提交快照 */
+    private void commitSubBaseline(Subscription s, String name, String url, String tag,
+            String etag, String lm, long expectLen, String sha, long len) {
+        s.assetName = name;
+        s.assetUrl = url;
+        s.tag = tag;
+        s.etag = etag;
+        s.lastModified = lm;
+        s.length = len > 0 ? len : expectLen;
+        s.sha256 = sha;
+        clearSubPending(s);
+        saveSubscriptions();
+    }
+
     /** 订阅下载：独立临时文件 + 单流重试 3 次（首试镜像，重试直连）→ SHA 对比 → 发布到 Download/ShanzaiAutoUpdate/ */
     private void downloadSubscription(Subscription s, boolean manual) {
+        File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
         try {
+            boolean hasPending = !s.pendingName.isEmpty() || !s.pendingUrl.isEmpty();
+            String useName = hasPending ? s.pendingName : sanitizeName(s.assetName);
+            String useUrl = hasPending
+                    ? (s.pendingUrl.isEmpty() ? s.url.trim() : s.pendingUrl)
+                    : (s.assetUrl.isEmpty() ? s.url.trim() : s.assetUrl);
+            String useTag = hasPending ? s.pendingTag : s.tag;
+            String useEtag = hasPending ? s.pendingEtag : s.etag;
+            String useLm = hasPending ? s.pendingLm : s.lastModified;
+            long useLen = hasPending ? s.pendingLen : s.length;
+            if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
             setSubState(s, "下载中", "");
-            String url = s.assetUrl.isEmpty() ? s.url.trim() : s.assetUrl;
-            String mirrorUrl = applyMirror(url, sessionMirrorOn, sessionMirrorPrefix);
-            File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
+            String mirrorUrl = applyMirror(useUrl, sessionMirrorOn, sessionMirrorPrefix);
             IOException last = null;
             boolean ok = false;
             for (int attempt = 0; attempt < 2 && !ok; attempt++) {
-                String use = attempt == 0 ? mirrorUrl : url;
+                String use = attempt == 0 ? mirrorUrl : useUrl;
                 try {
                     HttpURLConnection conn = open(use, null, null);
                     try {
@@ -5133,23 +5282,21 @@ public class MainActivity extends Activity {
 
             String sha = sha256File(tmp);
             long len = tmp.length();
-            // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知
+            // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知，但仍提交基线
             if (len > 0 && len == s.length && !s.sha256.isEmpty() && s.sha256.equalsIgnoreCase(sha)) {
-                tmp.delete();
+                commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
                 setSubState(s, "已是最新", "");
                 appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
                 return;
             }
-            String saved = publishSubFile(tmp, s.assetName);
-            s.lastDownloadName = s.assetName;
+            String saved = publishSubFile(tmp, useName);
+            s.lastDownloadName = useName;
             s.lastDownloadPath = saved;
             s.localPath = saved;
-            s.sha256 = sha;
-            s.length = len;
-            saveSubscriptions();
+            commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
             setSubState(s, "已下载", "");
-            notifySubDone(s.name, s.assetName);
-            appendLog("订阅[" + s.name + "] 新版本已保存到下载目录: " + s.assetName
+            notifySubDone(s.name, useName, s.id);
+            appendLog("订阅[" + s.name + "] 新版本已保存到下载目录: " + useName
                     + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…）");
             if (manual) toast("[" + s.name + "] 新版本已保存到下载目录");
         } catch (Exception e) {
@@ -5157,11 +5304,16 @@ public class MainActivity extends Activity {
             setSubState(s, "失败", msg);
             appendLog("订阅[" + s.name + "] 下载失败: " + msg);
             if (manual) toast("[" + s.name + "] 下载失败: " + msg);
+        } finally {
+            // P1-5：不论成功失败都删除临时文件，避免每订阅滞留一份安装包副本
+            if (tmp.exists()) tmp.delete();
         }
     }
 
     /** 发布到公共下载子目录 Download/ShanzaiAutoUpdate/；返回 content:// uri 或文件路径 */
     private String publishSubFile(File tmp, String name) throws IOException {
+        name = sanitizeName(name == null ? "" : name);
+        if (name.isEmpty()) throw new IOException("订阅文件名非法");
         String dir = Environment.DIRECTORY_DOWNLOADS + "/ShanzaiAutoUpdate";
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues v = new ContentValues();
@@ -5206,8 +5358,8 @@ public class MainActivity extends Activity {
         return dst.getAbsolutePath();
     }
 
-    /** 订阅下载完成通知：点击回到应用（侧边栏可见文件路径） */
-    private void notifySubDone(String subName, String fileName) {
+    /** 订阅下载完成通知：点击回到应用（侧边栏可见文件路径）；每个订阅独立通知 ID */
+    private void notifySubDone(String subName, String fileName, long subId) {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -5226,7 +5378,8 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
             Intent open = new Intent(this, MainActivity.class);
             open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            PendingIntent pi = PendingIntent.getActivity(this, 5, open, flags);
+            int nid = NOTIFY_SUB_DONE + (int) (Math.abs(subId) % 1000);
+            PendingIntent pi = PendingIntent.getActivity(this, nid, open, flags);
             Notification.Builder b;
             if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, chId);
             else { b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT); }
@@ -5235,7 +5388,7 @@ public class MainActivity extends Activity {
                     .setContentText(fileName + " 已保存到下载目录")
                     .setAutoCancel(true)
                     .setContentIntent(pi);
-            nm.notify(NOTIFY_SUB_DONE, b.build());
+            nm.notify(NOTIFY_SUB_DONE + (int) (Math.abs(subId) % 1000), b.build());
         } catch (Exception ignored) {}
     }
 
@@ -5468,9 +5621,19 @@ public class MainActivity extends Activity {
                         if (isNew) subscriptions.add(s);
                         s.name = name;
                         s.url = url;
+                        String newRules = rulesE.getText().toString().trim();
+                        // P1-6：修改链接或匹配规则后重置旧基线与待提交快照，避免继续用旧资产名发布
+                        if (!isNew && (!url.equals(s.url) || !newRules.equals(s.matchRules))) {
+                            s.assetName = ""; s.assetUrl = ""; s.tag = "";
+                            s.etag = ""; s.lastModified = ""; s.length = -1; s.sha256 = "";
+                            s.localPath = ""; s.lastDownloadName = ""; s.lastDownloadPath = "";
+                            clearSubPending(s);
+                            s.state = url.isEmpty() ? "未配置" : "待检查";
+                            s.error = "";
+                        }
                         s.wifiOnly = wifiS.isChecked();
                         s.autoDownload = autoS.isChecked();
-                        s.matchRules = rulesE.getText().toString().trim();
+                        s.matchRules = newRules;
                         saveSubscriptions();
                         rebuildSubscriptions();
                         appendLog("订阅[" + s.name + "] 已" + (isNew ? "添加" : "更新")
@@ -5536,7 +5699,7 @@ public class MainActivity extends Activity {
     }
 
     /** 记录服务端 ETag / Last-Modified（第一批只记录，用于续传比对与问题排查） */
-    private static void noteValidators(Task t, HttpURLConnection c) {
+    private static synchronized void noteValidators(Task t, HttpURLConnection c) {
         try {
             if (t.etag == null) t.etag = "";
             if (t.lastModified == null) t.lastModified = "";
@@ -5676,6 +5839,7 @@ public class MainActivity extends Activity {
     /** 分块临时文件长度与 session 记录的 pos 对齐：没文件/偏短则回退 pos，偏长则截断 */
     private void alignChunkFiles(Task t) throws IOException {
         for (int i = 0; i < t.chunks(); i++) {
+            long oldPos = t.pos[i];
             long start = t.start(i);
             long end = t.end(i);
             long chunkLen = end - start + 1;
@@ -5692,6 +5856,8 @@ public class MainActivity extends Activity {
             }
             t.pos[i] = start + want;
             if (t.pos[i] > end + 1) t.pos[i] = end + 1;
+            // Issue #12：回退 pos 时同步扣减全局已完成字节，避免进度虚高
+            if (t.pos[i] < oldPos) doneBytes.addAndGet(-(oldPos - t.pos[i]));
         }
     }
 
@@ -5743,6 +5909,7 @@ public class MainActivity extends Activity {
         if (ok) {
             if (!legacy.delete()) appendLog("旧版 .part 删除失败: " + t.name);
         } else {
+            doneBytes.addAndGet(-t.downloaded());   // Issue #12
             deleteChunkFiles(t);
             for (int i = 0; i < t.pos.length; i++) t.pos[i] = t.start(i);
         }

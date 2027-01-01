@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：3.2（versionCode 33）
+- 当前版本：3.3（versionCode 34）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -25,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-3.2-vc33.apk](release/Shanzai-3.2-vc33.apk)（271,335 字节，SHA-256 见 Release 说明）。
+最新安装包：[release/Shanzai-3.3-vc34.apk](release/Shanzai-3.3-vc34.apk)（271,335 字节，SHA-256 见 Release 说明）。
 
-- 同为 GitHub Release [v3.2-vc33](../../releases/tag/v3.2-vc33) 的附件，可直接下载
+- 同为 GitHub Release [v3.3-vc34](../../releases/tag/v3.3-vc34) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -57,10 +57,11 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（3.2 / versionCode 33）
+├── app/                            当前源码（3.3 / versionCode 34）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（3.2 / vc33）
+├── release/                        正式安装包（3.3 / vc34）
+├── deliverables/                   3.2 全量源码深度审查报告
 ├── verify/                         模拟器验证截图
 ├── docs/
 │   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
@@ -83,11 +84,13 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 | [docs/2.4-第一批修改-千问阅读版.txt](docs/2.4-第一批修改-千问阅读版.txt) | 同一批修改的修改前/后完整源码对照 |
 | [docs/code-review-2.5.md](docs/code-review-2.5.md) | 2.5 自动更新链路代码审查（5 项 P1 / 5 项 P2）与 2.6 修复记录 |
 | [docs/code-review-2.9-2.md](docs/code-review-2.9-2.md) | 2.9 第三批审查（自动更新恢复/安装链路、历史、Service 等区域） |
+| [deliverables/code-review-3.2-deep.md](deliverables/code-review-3.2-deep.md) | 3.2 全量源码深度审查（2 P0 / 9 P1 / 10 P2）与 3.3 修复记录 |
 
 ### 版本历史（近期）
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 3.3 | 34 | 深度审查修复：订阅新版基线原子提交、自动更新输入框自阻塞、CDN 过期缓存恢复、Android 9- 订阅安装、订阅配置原子写、日志/临时文件限幅与清理、多线程可见性加固、续传 If-Range 补全、进度回退扣减等 19 项 |
 | 3.2 | 33 | 严格按参考图重构：三页底部导航、搜索框、速度曲线、任务队列环形进度、FAB、头像 |
 | 3.1 | 32 | UI 按参考设计改版：深色科技风、渐变进度条/百分比、圆形控制钮、分块进度卡、订阅宣传卡、新应用图标 |
 | 3.0 | 31 | 12 项遗留缺陷修复：403/410 恢复路径、WakeLock 保活、暂停感知、SHA 作废、fd 泄漏等 |

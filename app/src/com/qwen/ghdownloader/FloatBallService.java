@@ -81,8 +81,11 @@ public class FloatBallService extends Service {
                         int dy = (int) e.getRawY() - downY;
                         if (Math.abs(dx) > dp(5) || Math.abs(dy) > dp(5)) moved = true;
                         if (moved) {
-                            lp.x = (int) startX + dx;
-                            lp.y = (int) startY + dy;
+                            int size = dp(52);
+                            int maxX = Math.max(0, getResources().getDisplayMetrics().widthPixels - size);
+                            int maxY = Math.max(0, getResources().getDisplayMetrics().heightPixels - size);
+                            lp.x = Math.max(0, Math.min(maxX, (int) startX + dx));
+                            lp.y = Math.max(0, Math.min(maxY, (int) startY + dy));
                             try { wm.updateViewLayout(v, lp); } catch (Exception ignored) {}
                         }
                         return true;
