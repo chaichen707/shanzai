@@ -1,0 +1,3256 @@
+package com.qwen.ghdownloader;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 闪载 · GitHub 多线程下载器 v2
+ * 功能：链接解析勾选、多线程分块、暂停/继续、断点续传（重启可恢复）、后台下载+通知栏进度、
+ *      限速、仅WiFi、批量链接、接收系统分享、剪贴板识别、镜像加速、剩余时间、失败重试、下载历史
+ */
+public class MainActivity extends Activity {
+
+    private EditText urlInput, mirrorInput;
+    private CheckBox mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck;
+    private Button parseBtn, pasteBtn, downloadBtn, pauseBtn, cancelBtn, retryFailedBtn,
+            selectAllBtn, clearHistoryBtn, exportLogBtn;
+    private Spinner threadSpinner, limitSpinner;
+    private LinearLayout resultList, historyList;
+    private ProgressBar progressBar;
+    private TextView statusText, logText;
+    private ScrollView rootScroll;
+
+    private final List<Candidate> candidates = new ArrayList<>();
+    private final List<CheckBox> checkBoxes = new ArrayList<>();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    // 会话状态
+    private final List<Task> tasks = new ArrayList<>();
+    private int sessionThreads = 8;
+    private boolean sessionMirrorOn = false;
+    private String sessionMirrorPrefix = "";
+    private long sessionLimit = 0;
+    private Throttle throttle = new Throttle(0);
+
+    private ExecutorService pool;
+    private volatile boolean cancelled = false;
+    private volatile boolean paused = false;
+    private volatile boolean downloading = false;
+    /** 每次分享请求的序号，用于丢弃过期结果；新分享总是生效，不再静默丢弃 */
+    private final AtomicInteger shareSeq = new AtomicInteger(0);
+    private String lastClipboardHandled = null;
+    private boolean skipClipboardOnce = false;
+    private boolean clipboardReadForResume = false;
+    private boolean activityResumed = false;
+    private final AtomicLong doneBytes = new AtomicLong(0);
+    private volatile long totalBytes = 0;
+    private volatile String currentFile = "";
+    private long lastTickBytes = 0;
+    private long lastTickTime = 0;
+    private long lastSaveTime = 0;
+    private final List<String> recentLogs = new ArrayList<>();
+    private final Object logLock = new Object();
+
+    private static final String UA =
+            "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+    private static final String[] FILE_EXTS = {
+            ".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".gz", ".7z", ".rar",
+            ".apk", ".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".jar",
+            ".iso", ".bin", ".whl", ".ipa", ".aab", ".pdf", ".xz", ".bz2",
+            ".m3u8", ".mp4", ".mkv", ".avi", ".flv", ".mov", ".wmv", ".webm", ".mp3",
+            ".m4a", ".flac", ".wav", ".ogg", ".aac", ".torrent", ".epub", ".mobi",
+            ".ppt", ".pptx", ".xls", ".xlsx", ".doc", ".docx", ".txt", ".csv"
+    };
+
+    private static final long[] LIMITS = {0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024};
+
+    /** 第一批：单流/分块统一最大重试次数（与原版本说明一致：6 次），指数退避 + 随机抖动 */
+    private static final int MAX_RETRY = 6;
+    private static final long RETRY_BASE_MS = 500L;
+    private static final long RETRY_MAX_MS = 8000L;
+    private static final long RETRY_JITTER_MS = 300L;
+
+    private static final int BLUE = Color.parseColor("#1E88E5");
+    private static final int DARK_BLUE = Color.parseColor("#1565C0");
+    private static final int TEXT_MAIN = Color.parseColor("#263238");
+    private static final int TEXT_SUB = Color.parseColor("#78909C");
+
+    private static class Candidate {
+        String url; String name; long size;
+        Candidate(String url, String name, long size) { this.url = url; this.name = name; this.size = size; }
+    }
+
+    /** 下载任务：status 0=未完成 1=完成 2=失败；pos 为每块下一个待写字节 */
+    private static class Task {
+        String url; String name; long size; int status; boolean rangeOk; long[] pos;
+        String etag = "";         // 服务端 ETag：第一批只记录，供续传比对与问题排查
+        String lastModified = ""; // 服务端 Last-Modified：第一批只记录
+        volatile int generation;   // 代次：任务重启/降级单流后让残留线程自动失效
+        volatile boolean aborted;
+        volatile boolean releaseRetryDone;
+        int chunks() { return pos.length; }
+        long start(int i) { return i * size / pos.length; }
+        long end(int i) { return i == pos.length - 1 ? size - 1 : (i + 1) * size / pos.length - 1; }
+        void resetPos() {
+            for (int i = 0; i < pos.length; i++) pos[i] = start(i);
+        }
+        long downloaded() {
+            if (status == 1) return Math.max(size, 0);
+            long d = 0;
+            for (int i = 0; i < pos.length; i++) d += Math.max(0, pos[i] - start(i));
+            return d;
+        }
+    }
+
+    /** 全局限速（四分之一秒配额） */
+    private static class Throttle {
+        long limit; long winStart; long winBytes;
+        Throttle(long l) { limit = l; }
+        synchronized void consume(int n) {
+            if (limit <= 0) return;
+            long now = System.currentTimeMillis();
+            if (winStart == 0) { winStart = now; winBytes = 0; }
+            winBytes += n;
+            long quota = Math.max(1024, limit / 4);
+            if (winBytes >= quota) {
+                long elapsed = System.currentTimeMillis() - winStart;
+                if (elapsed < 250) {
+                    try { wait(250 - elapsed); } catch (InterruptedException ignored) {}
+                }
+                winStart = System.currentTimeMillis();
+                winBytes = 0;
+            }
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        buildUi();
+        setContentView(rootScroll);
+        loadHistory();
+        // 仅在首次创建时处理启动分享；Activity 重建时 getIntent() 仍是旧分享，不能重复触发
+        if (savedInstanceState == null) handleShareIntent(getIntent());
+        if (loadSession() && hasUnfinished()) {
+            setStatus("检测到未完成的下载任务，点「继续」接着下");
+        }
+        refreshControls();
+        restoreEntries();
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29) {
+            if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())
+                || !"text/plain".equals(intent.getType())) return;
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text == null || text.trim().isEmpty()) return;
+        // 从后台/分享任务启动时不读取剪贴板，避免覆盖分享内容
+        if (!activityResumed) skipClipboardOnce = true;
+
+        // DeepSeek 分享链接：提取 share_id 后后台读取分享内容
+        Matcher sm = DEEPSEEK_SHARE_PATTERN.matcher(text);
+        if (sm.find()) {
+            fetchDeepSeekShare(sm.group(1), text);
+            return;
+        }
+
+        // 其余分享：保留原有纯文本提取逻辑
+        String url = extractUrl(text);
+        if (url != null) {
+            urlInput.setText(url);
+            toast("已接收分享链接，点「解析链接」");
+        }
+    }
+
+    private static final String DEEPSEEK_SHARE_API =
+            "https://chat.deepseek.com/api/v0/share/content?share_id=";
+    private static final Pattern SHARE_LINK_PATTERN =
+            Pattern.compile("https?://[\\w\\-./?%&=+#:@~,;!()'\\[\\]]+");
+    private static final Pattern DEEPSEEK_SHARE_PATTERN =
+            Pattern.compile("chat\\.deepseek\\.com/share/([A-Za-z0-9_-]+)");
+
+    private static final String SHARE_FAIL_NO_LINK = "未能从分享链接提取到下载链接";
+
+    private static class DeepSeekShareResponse {
+        int httpCode = -1;
+        Integer apiCode;
+        Integer bizCode;
+        String bizMsg = "";
+        String body = "";
+        String bodyHead = "";
+        int bodyLength;
+        String texts = "";
+        int textLength;
+        String error;
+        String failure;
+    }
+
+    private void fetchDeepSeekShare(final String shareId, final String shareText) {
+        final int seq = shareSeq.incrementAndGet();
+        setStatus("正在读取 DeepSeek 分享内容…");
+        appendLog("收到 DeepSeek 分享，正在提取下载链接");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                DeepSeekShareResponse resp = null;
+                try {
+                    resp = fetchDeepSeekShareJson(shareId);
+                } catch (Throwable t) {
+                    resp = new DeepSeekShareResponse();
+                    resp.error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
+                    resp.failure = SHARE_FAIL_NO_LINK;
+                    appendLog("DeepSeek 诊断：请求异常=" + resp.error);
+                }
+                // 已有更新的分享请求：丢弃本次过期结果，避免旧结果覆盖新分享
+                if (seq != shareSeq.get()) {
+                    appendLog("DeepSeek：已收到更新的分享请求，忽略本次旧结果");
+                    return;
+                }
+                final DeepSeekShareResponse r = resp;
+                List<String> extracted = new ArrayList<>();
+                if (r.failure == null) {
+                    extracted = extractShareDownloadLinks(r.texts);
+                    // 结构化消息文本没取到链接时，改从完整响应体（不限前 500 字）兜底扫描
+                    if (extracted.isEmpty() && !r.body.isEmpty()) {
+                        extracted = extractShareDownloadLinks(collectJsonStrings(r.body));
+                        if (!extracted.isEmpty()) {
+                            appendLog("DeepSeek：结构化文本未取到链接，已从完整响应体兜底提取");
+                        }
+                    }
+                }
+                final List<String> links = extracted;
+                final String failure;
+                if (r.failure != null) failure = r.failure;
+                else if (links.isEmpty()) failure = SHARE_FAIL_NO_LINK;
+                else failure = null;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        // 页面已关闭或已有更新的分享请求时，不再更新界面/弹窗
+                        if (seq != shareSeq.get() || isFinishing() || isDestroyed()) return;
+                        if (failure == null) {
+                            showShareLinks(links);
+                            return;
+                        }
+                        appendLog("DeepSeek 分享失败：" + failure
+                                + (r.httpCode > 0 ? "（HTTP " + r.httpCode + "）" : ""));
+                        setStatus("已就绪");
+                        toast(failure);
+                        // 备用：请求/解析失败且分享文本中另有非 DeepSeek 链接时按纯文本填入
+                        if (failure.startsWith(SHARE_FAIL_NO_LINK)) {
+                            String fallback = extractNonDeepSeekUrl(shareText);
+                            if (fallback != null) {
+                                urlInput.setText(fallback);
+                                appendLog("已按纯文本方式填入分享中的链接");
+                            }
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /** 单次 GET，15 秒超时，不重试；记录 HTTP 状态码、biz_code、响应体前 500 字符 */
+    private DeepSeekShareResponse fetchDeepSeekShareJson(String shareId) {
+        DeepSeekShareResponse r = new DeepSeekShareResponse();
+        HttpURLConnection c = null;
+        try {
+            URL url = new URL(DEEPSEEK_SHARE_API + URLEncoder.encode(shareId, "UTF-8"));
+            c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(15000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", UA);
+            r.httpCode = c.getResponseCode();
+            InputStream in = (r.httpCode >= 200 && r.httpCode < 400)
+                    ? c.getInputStream() : c.getErrorStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            if (in != null) {
+                byte[] buf = new byte[16384];
+                int n;
+                long total = 0;
+                try {
+                    while ((n = in.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        total += n;
+                        if (total > 4 * 1024 * 1024) break;
+                    }
+                } finally {
+                    try { in.close(); } catch (Exception ignored) {}
+                }
+            }
+            String body = bos.toString("UTF-8");
+            r.body = body;
+            r.bodyLength = body.length();
+            r.bodyHead = head500(body);
+
+            JSONObject root = null;
+            if (body.trim().startsWith("{")) {
+                try {
+                    root = new JSONObject(body);
+                    r.apiCode = root.has("code") && !root.isNull("code")
+                            ? Integer.valueOf(root.optInt("code")) : null;
+                    r.bizCode = readBizCode(root);
+                    r.bizMsg = readBizMsg(root);
+                } catch (Exception pe) {
+                    r.error = "JSON 解析失败: " + pe.getClass().getSimpleName()
+                            + ": " + String.valueOf(pe.getMessage());
+                }
+            }
+
+            if (r.httpCode == 401 || r.httpCode == 403) {
+                r.failure = "分享未公开或已失效";
+            } else if (r.httpCode == 429) {
+                r.failure = "请求被限流，稍后重试";
+            } else if (r.httpCode != 200) {
+                r.failure = SHARE_FAIL_NO_LINK + "（HTTP " + r.httpCode + "）";
+            } else if (r.bizCode != null && r.bizCode != 0) {
+                r.failure = "分享不存在或未公开";
+            } else if (root == null) {
+                r.failure = SHARE_FAIL_NO_LINK;
+                if (r.error == null) r.error = "响应不是有效 JSON";
+            } else {
+                r.texts = parseDeepSeekShareText(root);
+                r.textLength = r.texts.length();
+            }
+        } catch (Exception e) {
+            r.error = e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage());
+            if (r.failure == null) r.failure = SHARE_FAIL_NO_LINK;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+
+        appendLog("DeepSeek 诊断：HTTP=" + (r.httpCode > 0 ? String.valueOf(r.httpCode) : "未获取")
+                + "，biz_code=" + (r.bizCode == null ? "未返回" : String.valueOf(r.bizCode))
+                + (r.apiCode == null ? "" : "，code=" + r.apiCode)
+                + (r.bizMsg.isEmpty() ? "" : "，biz_msg=" + r.bizMsg)
+                + (r.error == null ? "" : "，异常=" + r.error)
+                + "，响应总长=" + r.bodyLength + "字符"
+                + "，解析文本=" + r.textLength + "字符"
+                + "，前500字预览=" + (r.bodyHead.isEmpty() ? "(空)" : r.bodyHead));
+        return r;
+    }
+
+    /** 递归收集完整 JSON 中所有字符串值，供完整响应体兜底提取链接（不限于前 500 字） */
+    private static String collectJsonStrings(String json) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            collectJsonStrings(new JSONObject(json), sb);
+            return sb.toString();
+        } catch (Exception e) {
+            return json == null ? "" : json.replace("\\/", "/");
+        }
+    }
+
+    private static void collectJsonStrings(Object node, StringBuilder out) {
+        if (node instanceof JSONObject) {
+            JSONObject obj = (JSONObject) node;
+            Iterator<String> it = obj.keys();
+            while (it.hasNext()) {
+                collectJsonStrings(obj.opt(it.next()), out);
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                collectJsonStrings(arr.opt(i), out);
+            }
+        } else if (node instanceof String) {
+            out.append((String) node).append('\n');
+        }
+    }
+
+    private static Integer readBizCode(JSONObject root) {
+        if (root == null) return null;
+        if (root.has("biz_code") && !root.isNull("biz_code"))
+            return Integer.valueOf(root.optInt("biz_code"));
+        JSONObject data = root.optJSONObject("data");
+        if (data != null && data.has("biz_code") && !data.isNull("biz_code"))
+            return Integer.valueOf(data.optInt("biz_code"));
+        return null;
+    }
+
+    private static String readBizMsg(JSONObject root) {
+        if (root == null) return "";
+        String[] bizKeys = {"biz_msg", "bizMsg"};
+        String[] msgKeys = {"msg", "message"};
+        for (String k : bizKeys) {
+            String v = root.optString(k, "");
+            if (!v.isEmpty()) return v;
+        }
+        JSONObject data = root.optJSONObject("data");
+        if (data != null) {
+            for (String k : bizKeys) {
+                String v = data.optString(k, "");
+                if (!v.isEmpty()) return v;
+            }
+        }
+        for (String k : msgKeys) {
+            String v = root.optString(k, "");
+            if (!v.isEmpty()) return v;
+        }
+        if (data != null) {
+            for (String k : msgKeys) {
+                String v = data.optString(k, "");
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return "";
+    }
+
+    private static String head500(String body) {
+        if (body == null) return "";
+        String s = body.replace('\n', ' ').replace('\r', ' ').trim();
+        return s.length() <= 500 ? s : s.substring(0, 500);
+    }
+
+    /** 优先尝试 data.biz_data.messages，再尝试 data.messages；遍历全部消息并记录诊断 */
+    private String parseDeepSeekShareText(JSONObject root) {
+        if (root == null) return "";
+        JSONObject data = root.optJSONObject("data");
+        if (data == null) {
+            appendLog("DeepSeek 解析：data 为空，无法读取 messages");
+            return "";
+        }
+
+        JSONArray messages = null;
+        String path = "";
+        JSONObject bizData = data.optJSONObject("biz_data");
+        if (bizData != null) {
+            JSONArray bizMsgs = bizData.optJSONArray("messages");
+            if (bizMsgs != null && bizMsgs.length() > 0) {
+                messages = bizMsgs;
+                path = "data.biz_data.messages";
+            }
+        }
+        if (messages == null) {
+            JSONArray legacy = data.optJSONArray("messages");
+            if (legacy != null && legacy.length() > 0) {
+                messages = legacy;
+                path = "data.messages";
+            }
+        }
+        if (messages == null) {
+            appendLog("DeepSeek 解析：data.biz_data.messages 与 data.messages 均不存在或为空");
+            return "";
+        }
+        appendLog("DeepSeek 解析：消息来源=" + path + "，消息总数=" + messages.length());
+
+        StringBuilder fromFragments = new StringBuilder();
+        int reqCount = 0, respCount = 0, otherCount = 0, fragTextCount = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject msg = messages.optJSONObject(i);
+            if (msg == null) {
+                appendLog("DeepSeek 消息[" + i + "] 不是 JSON 对象");
+                continue;
+            }
+            String role = msg.optString("role", "(无)");
+            JSONArray fragments = msg.optJSONArray("fragments");
+            if (fragments == null) {
+                appendLog("DeepSeek 消息[" + i + "] role=" + role + " fragments=无");
+                continue;
+            }
+            StringBuilder typeList = new StringBuilder();
+            for (int j = 0; j < fragments.length(); j++) {
+                JSONObject f = fragments.optJSONObject(j);
+                if (typeList.length() > 0) typeList.append(",");
+                if (f == null) {
+                    typeList.append("(非对象)");
+                    continue;
+                }
+                String type = f.optString("type", "");
+                typeList.append(type.isEmpty() ? "(空)" : type);
+                if ("REQUEST".equalsIgnoreCase(type)) {
+                    reqCount++;
+                } else if ("RESPONSE".equalsIgnoreCase(type)) {
+                    respCount++;
+                } else {
+                    otherCount++;
+                    continue;
+                }
+                String t = f.optString("content", "");
+                if (t.isEmpty()) t = f.optString("text", "");
+                if (!t.isEmpty()) {
+                    fromFragments.append(t).append('\n');
+                    fragTextCount++;
+                }
+            }
+            appendLog("DeepSeek 消息[" + i + "] role=" + role + " fragments类型=[" + typeList + "]");
+        }
+
+        if (fromFragments.length() > 0) {
+            String result = fromFragments.toString();
+            appendLog("DeepSeek 解析：片段文本拼接完成，REQUEST片段=" + reqCount
+                    + "，RESPONSE片段=" + respCount + "，其他类型=" + otherCount
+                    + "，有效文本片段=" + fragTextCount + "，文本长度=" + result.length()
+                    + "，拼接文本前500字=" + head500(result));
+            return result;
+        }
+
+        StringBuilder fromContent = new StringBuilder();
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject msg = messages.optJSONObject(i);
+            if (msg == null) continue;
+            String content = msg.optString("content", "");
+            if (!content.isEmpty()) fromContent.append(content).append('\n');
+        }
+        String result = fromContent.toString();
+        appendLog("DeepSeek 解析：无可用 REQUEST/RESPONSE 片段文本（REQUEST=" + reqCount
+                + "，RESPONSE=" + respCount + "，其他类型=" + otherCount
+                + "），回退 messages[].content，文本长度=" + result.length()
+                + "，拼接文本前500字=" + head500(result));
+        return result;
+    }
+
+    private List<String> extractShareDownloadLinks(String text) {
+        List<String> rawUrls = new ArrayList<>();
+        if (text != null) {
+            Matcher m = SHARE_LINK_PATTERN.matcher(text);
+            while (m.find()) rawUrls.add(m.group());
+        }
+        appendLog("DeepSeek 链接：待扫描文本长度=" + (text == null ? 0 : text.length())
+                + "，正则匹配到 " + rawUrls.size() + " 个原始URL=" + rawUrls);
+
+        LinkedHashSet<String> all = new LinkedHashSet<>();
+        for (String raw : rawUrls) {
+            String link = cleanUrl(raw);
+            if (link.isEmpty()) {
+                appendLog("DeepSeek 链接：过滤 " + raw + "，原因=清理尾部标点后为空");
+                continue;
+            }
+            if (!link.equals(raw)) {
+                appendLog("DeepSeek 链接：cleanUrl " + raw + " -> " + link);
+            }
+            if (isDeepSeekLink(link)) {
+                appendLog("DeepSeek 链接：过滤 " + link + "，原因=DeepSeek 自身链接");
+                continue;
+            }
+            if (!all.add(link)) {
+                appendLog("DeepSeek 链接：过滤 " + link + "，原因=重复链接");
+            }
+        }
+
+        List<String> preferred = new ArrayList<>();
+        for (String link : all) {
+            if (isPreferredDownloadLink(link)) preferred.add(link);
+        }
+        List<String> result;
+        if (!preferred.isEmpty()) {
+            for (String link : all) {
+                if (!preferred.contains(link)) {
+                    appendLog("DeepSeek 链接：过滤 " + link
+                            + "，原因=非优先下载链接（已有 .apk/.zip/.exe/.msi/.dmg/.tar.gz 或 GitHub Releases 链接）");
+                }
+            }
+            result = preferred;
+        } else {
+            result = new ArrayList<>(all);
+        }
+        appendLog("DeepSeek 链接：过滤后保留 " + result.size() + " 个=" + result);
+        return result;
+    }
+
+    /** 统一清理 URL 尾部：中文标点、英文标点、Markdown 符号、% 与 &，循环直到末尾干净 */
+    private static String cleanUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        while (s.length() > 0) {
+            char c = s.charAt(s.length() - 1);
+            boolean trim = c == '。' || c == '，' || c == '、' || c == '；' || c == '：'
+                    || c == '！' || c == '？' || c == '）' || c == '】' || c == '》'
+                    || c == '」' || c == '』' || c == '”' || c == '’'
+                    || c == ')' || c == ']' || c == '}' || c == '>'
+                    || c == '"' || c == '\'' || c == '`' || c == '*'
+                    || c == '.' || c == ',' || c == ';' || c == '!' || c == '?'
+                    || c == '%' || c == '&';
+            if (!trim) break;
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    private static boolean isDeepSeekLink(String url) {
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host != null && lower(host).contains("deepseek.com")) return true;
+        } catch (Exception ignored) {}
+        return lower(url).contains("deepseek.com/");
+    }
+
+    private static boolean isPreferredDownloadLink(String url) {
+        String l = lower(url);
+        if (l.contains(".apk") || l.contains(".zip") || l.contains(".exe")
+                || l.contains(".msi") || l.contains(".dmg") || l.contains(".tar.gz")) return true;
+        return l.contains("github.com/") && l.contains("/releases/");
+    }
+
+    private static String extractNonDeepSeekUrl(String text) {
+        if (text == null) return null;
+        Matcher m = SHARE_LINK_PATTERN.matcher(text);
+        while (m.find()) {
+            String link = cleanUrl(m.group());
+            if (!link.isEmpty() && !isDeepSeekLink(link)) return link;
+        }
+        return null;
+    }
+
+    private void showShareLinks(final List<String> links) {
+        if (isFinishing() || isDestroyed()) return;
+        if (links.size() == 1) {
+            urlInput.setText(links.get(0));
+            appendLog("已从 DeepSeek 分享提取到下载链接，开始解析");
+            toast("已提取下载链接，正在解析");
+            startParse();
+            return;
+        }
+        final boolean[] checked = new boolean[links.size()];
+        for (int i = 0; i < checked.length; i++) checked[i] = true;
+        new AlertDialog.Builder(this)
+                .setTitle("选择要解析的链接（共 " + links.size() + " 个）")
+                .setMultiChoiceItems(links.toArray(new String[0]), checked,
+                        new DialogInterface.OnMultiChoiceClickListener() {
+                            @Override public void onClick(DialogInterface dialog, int which, boolean isChecked) {
+                                checked[which] = isChecked;
+                            }
+                        })
+                .setPositiveButton("解析所选", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < links.size(); i++) {
+                            if (!checked[i]) continue;
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(links.get(i));
+                        }
+                        if (sb.length() == 0) {
+                            toast("请至少勾选一个链接");
+                            return;
+                        }
+                        urlInput.setText(sb.toString());
+                        appendLog("已从 DeepSeek 分享提取到 " + links.size() + " 个链接，开始解析所选");
+                        startParse();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static String extractUrl(String text) {
+        Matcher m = SHARE_LINK_PATTERN.matcher(text);
+        return m.find() ? cleanUrl(m.group()) : null;
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (downloading) {
+            moveTaskToBack(true);
+            toast("下载在后台继续，通知栏可看进度");
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    private int dp(int v) {
+        return (int) (getResources().getDisplayMetrics().density * v + 0.5f);
+    }
+
+    // ---------------- 界面 ----------------
+
+    private GradientDrawable roundRect(int color, float radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp((int) radiusDp));
+        return d;
+    }
+
+    private GradientDrawable gradient(int c1, int c2, float radiusDp) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{c1, c2});
+        d.setCornerRadius(dp((int) radiusDp));
+        return d;
+    }
+
+    private GradientDrawable roundRectStroke(int fill, int stroke, float radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setStroke(dp(1), stroke);
+        d.setCornerRadius(dp((int) radiusDp));
+        return d;
+    }
+
+    private LinearLayout newCard(String sectionTitle) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundRect(Color.WHITE, 18));
+        card.setElevation(dp(2));
+        card.setPadding(dp(16), dp(14), dp(16), dp(16));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        card.setLayoutParams(lp);
+        if (sectionTitle != null) {
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            head.setPadding(0, 0, 0, dp(10));
+            View bar = new View(this);
+            bar.setBackground(roundRect(BLUE, 2));
+            head.addView(bar, new LinearLayout.LayoutParams(dp(4), dp(16)));
+            TextView t = new TextView(this);
+            t.setText(sectionTitle);
+            t.setTextSize(15);
+            t.setTypeface(null, Typeface.BOLD);
+            t.setTextColor(TEXT_MAIN);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.leftMargin = dp(8);
+            head.addView(t, tlp);
+            card.addView(head);
+        }
+        return card;
+    }
+
+    private Button primaryButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setBackground(gradient(BLUE, DARK_BLUE, 26));
+        b.setStateListAnimator(null);
+        b.setAllCaps(false);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        return b;
+    }
+
+    private Button plainButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(DARK_BLUE);
+        b.setTextSize(13);
+        b.setBackground(roundRect(Color.parseColor("#E8F1FD"), 26));
+        b.setStateListAnimator(null);
+        b.setAllCaps(false);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        return b;
+    }
+
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(16), dp(16), dp(28));
+        root.setBackgroundColor(Color.parseColor("#F2F4F8"));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable hg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{BLUE, DARK_BLUE});
+        hg.setCornerRadius(dp(22));
+        header.setBackground(hg);
+        header.setElevation(dp(4));
+        header.setPadding(dp(20), dp(18), dp(20), dp(18));
+        TextView title = new TextView(this);
+        title.setText("闪载");
+        title.setTextSize(26);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setTextColor(Color.WHITE);
+        header.addView(title);
+        TextView subtitle = new TextView(this);
+        subtitle.setText("GitHub 多线程极速下载 · 断点续传 · 后台下载");
+        subtitle.setTextSize(12);
+        subtitle.setTextColor(Color.parseColor("#D6E9FF"));
+        subtitle.setPadding(0, dp(4), 0, 0);
+        header.addView(subtitle);
+        root.addView(header);
+
+        // ① 输入链接
+        LinearLayout card1 = newCard("① 输入链接（支持多行批量）");
+        urlInput = new EditText(this);
+        urlInput.setHint("粘贴网页链接，如 https://github.com/用户/仓库/releases\n多个直链可每行一个");
+        urlInput.setTextSize(13);
+        urlInput.setSingleLine(false);
+        urlInput.setMaxLines(4);
+        urlInput.setTextColor(TEXT_MAIN);
+        urlInput.setHintTextColor(Color.parseColor("#9AA7B5"));
+        urlInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 12));
+        urlInput.setPadding(dp(12), dp(12), dp(12), dp(12));
+        card1.addView(urlInput);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setPadding(0, dp(8), 0, 0);
+        parseBtn = primaryButton("解析链接");
+        parseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startParse(); }
+        });
+        row1.addView(parseBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+        pasteBtn = plainButton("粘贴");
+        pasteBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pasteFromClipboard(); }
+        });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        plp.leftMargin = dp(8);
+        row1.addView(pasteBtn, plp);
+        card1.addView(row1);
+        root.addView(card1);
+
+        // ② 选择文件与选项
+        LinearLayout card2 = newCard("② 选择文件");
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tv = new TextView(this);
+        tv.setText("线程");
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT_MAIN);
+        row2.addView(tv);
+        threadSpinner = new Spinner(this);
+        threadSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"1", "2", "4", "8", "16", "32"}));
+        threadSpinner.setSelection(3);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(4);
+        row2.addView(threadSpinner, slp);
+        TextView tv2 = new TextView(this);
+        tv2.setText("限速");
+        tv2.setTextSize(13);
+        tv2.setTextColor(TEXT_MAIN);
+        tv2.setPadding(dp(8), 0, 0, 0);
+        row2.addView(tv2);
+        limitSpinner = new Spinner(this);
+        limitSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"不限", "512KB/s", "1MB/s", "2MB/s", "5MB/s"}));
+        limitSpinner.setSelection(0);
+        row2.addView(limitSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card2.addView(row2);
+
+        LinearLayout row2b = new LinearLayout(this);
+        row2b.setOrientation(LinearLayout.HORIZONTAL);
+        row2b.setGravity(Gravity.CENTER_VERTICAL);
+        wifiCheck = new CheckBox(this);
+        wifiCheck.setText("仅 WiFi 下载");
+        wifiCheck.setTextSize(12);
+        wifiCheck.setTextColor(Color.parseColor("#37474F"));
+        row2b.addView(wifiCheck);
+        selectAllBtn = plainButton("全选/全不选");
+        selectAllBtn.setTextSize(12);
+        selectAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean allChecked = true;
+                for (CheckBox c : checkBoxes) if (!c.isChecked()) { allChecked = false; break; }
+                for (CheckBox c : checkBoxes) c.setChecked(!allChecked);
+            }
+        });
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        alp.leftMargin = dp(8);
+        row2b.addView(selectAllBtn, alp);
+        card2.addView(row2b);
+
+        mirrorCheck = new CheckBox(this);
+        mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
+        mirrorCheck.setTextSize(12);
+        mirrorCheck.setTextColor(Color.parseColor("#37474F"));
+        card2.addView(mirrorCheck);
+        mirrorInput = new EditText(this);
+        mirrorInput.setText("https://ghfast.top/");
+        mirrorInput.setTextSize(12);
+        mirrorInput.setSingleLine(true);
+        mirrorInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 10));
+        mirrorInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mirrorInput.setVisibility(View.GONE);
+        card2.addView(mirrorInput);
+        mirrorCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
+            }
+        });
+
+        resultList = new LinearLayout(this);
+        resultList.setOrientation(LinearLayout.VERTICAL);
+        resultList.setPadding(0, dp(6), 0, 0);
+        card2.addView(resultList);
+        TextView emptyHint = new TextView(this);
+        emptyHint.setText("解析后这里会列出可下载的文件");
+        emptyHint.setTextSize(12);
+        emptyHint.setTextColor(TEXT_SUB);
+        resultList.addView(emptyHint);
+        root.addView(card2);
+
+        // ③ 下载
+        LinearLayout card3 = newCard("③ 下载");
+        LinearLayout row3 = new LinearLayout(this);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
+        downloadBtn = primaryButton("下载所选");
+        downloadBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startDownload(); }
+        });
+        row3.addView(downloadBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+        pauseBtn = plainButton("暂停");
+        pauseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (downloading) { doPause(); } else { doResume(); }
+            }
+        });
+        LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pslp.leftMargin = dp(6);
+        row3.addView(pauseBtn, pslp);
+        cancelBtn = plainButton("取消");
+        cancelBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doCancel(); }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clp.leftMargin = dp(6);
+        row3.addView(cancelBtn, clp);
+        card3.addView(row3);
+
+        retryFailedBtn = plainButton("重试失败项");
+        retryFailedBtn.setTextSize(12);
+        retryFailedBtn.setVisibility(View.GONE);
+        retryFailedBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { retryFailed(); }
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(6);
+        card3.addView(retryFailedBtn, rlp);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgressTintList(ColorStateList.valueOf(BLUE));
+        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#E3E8F0")));
+        progressBar.setPadding(0, dp(14), 0, 0);
+        card3.addView(progressBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        statusText = new TextView(this);
+        statusText.setText("就绪");
+        statusText.setTextSize(14);
+        statusText.setTypeface(null, Typeface.BOLD);
+        statusText.setTextColor(DARK_BLUE);
+        statusText.setPadding(0, dp(8), 0, 0);
+        card3.addView(statusText);
+
+        logText = new TextView(this);
+        logText.setTextSize(11);
+        logText.setTextColor(Color.parseColor("#607D8B"));
+        logText.setBackground(roundRect(Color.parseColor("#F7F9FC"), 10));
+        logText.setPadding(dp(10), dp(8), dp(10), dp(8));
+        logText.setTextIsSelectable(true);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = dp(8);
+        card3.addView(logText, llp);
+
+        exportLogBtn = plainButton("导出日志（反馈问题用）");
+        exportLogBtn.setTextSize(12);
+        exportLogBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { exportLog(); }
+        });
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(6);
+        card3.addView(exportLogBtn, elp);
+        root.addView(card3);
+
+        // ④ 下载历史
+        LinearLayout card4 = newCard("④ 下载历史");
+        historyList = new LinearLayout(this);
+        historyList.setOrientation(LinearLayout.VERTICAL);
+        card4.addView(historyList);
+        clearHistoryBtn = plainButton("清空历史");
+        clearHistoryBtn.setTextSize(12);
+        clearHistoryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { clearHistory(); }
+        });
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(6);
+        card4.addView(clearHistoryBtn, hlp);
+        root.addView(card4);
+
+        // ⑤ 快捷入口
+        LinearLayout card5 = newCard("⑤ 快捷入口");
+        Button shortcutBtn = plainButton("创建桌面快捷方式");
+        shortcutBtn.setTextSize(12);
+        shortcutBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { createShortcut(); }
+        });
+        card5.addView(shortcutBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        floatBallCheck = new CheckBox(this);
+        floatBallCheck.setText("悬浮球入口（其他应用上方的小球，点一下回到闪载）");
+        floatBallCheck.setTextSize(12);
+        floatBallCheck.setTextColor(Color.parseColor("#37474F"));
+        floatBallCheck.setPadding(0, dp(6), 0, 0);
+        floatBallCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleFloatBall(floatBallCheck.isChecked()); }
+        });
+        card5.addView(floatBallCheck);
+
+        notifyEntryCheck = new CheckBox(this);
+        notifyEntryCheck.setText("通知栏常驻入口（下拉通知点一下进入闪载）");
+        notifyEntryCheck.setTextSize(12);
+        notifyEntryCheck.setTextColor(Color.parseColor("#37474F"));
+        notifyEntryCheck.setPadding(0, dp(6), 0, 0);
+        notifyEntryCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleNotifyEntry(notifyEntryCheck.isChecked()); }
+        });
+        card5.addView(notifyEntryCheck);
+
+        TextView shareHint = new TextView(this);
+        shareHint.setText("分享菜单入口：在浏览器或其他 App 中选中链接 →「分享」→ 选择「闪载」，即可带链接直接进入。");
+        shareHint.setTextSize(12);
+        shareHint.setTextColor(TEXT_SUB);
+        shareHint.setPadding(0, dp(6), 0, 0);
+        card5.addView(shareHint);
+        root.addView(card5);
+
+        rootScroll = new ScrollView(this);
+        rootScroll.setFillViewport(true);
+        rootScroll.setClipToPadding(false);
+        rootScroll.addView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    // ---------------- 快捷入口 ----------------
+
+    private SharedPreferences prefs() { return getSharedPreferences("entry", MODE_PRIVATE); }
+
+    private void createShortcut() {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                ShortcutManager sm = (ShortcutManager) getSystemService(Context.SHORTCUT_SERVICE);
+                if (sm != null && sm.isRequestPinShortcutSupported()) {
+                    Intent launch = new Intent(this, MainActivity.class)
+                            .setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                    ShortcutInfo si = new ShortcutInfo.Builder(this, "shanzai_launch")
+                            .setShortLabel("闪载")
+                            .setLongLabel("闪载 · 多线程下载器")
+                            .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                            .setIntent(launch)
+                            .build();
+                    sm.requestPinShortcut(si, null);
+                    toast("已发送创建请求，请在桌面确认");
+                } else {
+                    toast("当前桌面不支持一键创建快捷方式，请在应用列表长按「闪载」拖到桌面");
+                }
+            } else {
+                Intent i = new Intent("com.android.launcher.action.INSTALL_SHORTCUT");
+                i.putExtra(Intent.EXTRA_SHORTCUT_NAME, "闪载");
+                i.putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE,
+                        Intent.ShortcutIconResource.fromContext(this, R.mipmap.ic_launcher));
+                i.putExtra(Intent.EXTRA_SHORTCUT_INTENT,
+                        new Intent(this, MainActivity.class).setAction(Intent.ACTION_MAIN));
+                sendBroadcast(i);
+                toast("已发送创建请求，请看桌面");
+            }
+            appendLog("桌面快捷方式：已请求创建");
+        } catch (Exception e) {
+            logThrowable("创建快捷方式失败", e);
+            toast("创建快捷方式失败: " + e.getMessage());
+        }
+    }
+
+    private boolean hasOverlayPermission() {
+        if (Build.VERSION.SDK_INT >= 23) return Settings.canDrawOverlays(this);
+        return true;
+    }
+
+    private void toggleFloatBall(boolean on) {
+        if (on) {
+            if (!hasOverlayPermission()) {
+                floatBallCheck.setChecked(false);
+                toast("请先允许「显示在其他应用上层」，授权后回来再勾选一次");
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Exception e) { logThrowable("打开悬浮窗权限设置失败", e); }
+                return;
+            }
+            startService(new Intent(this, FloatBallService.class));
+            prefs().edit().putBoolean("float", true).apply();
+            appendLog("悬浮球入口已开启");
+        } else {
+            stopService(new Intent(this, FloatBallService.class));
+            prefs().edit().putBoolean("float", false).apply();
+            appendLog("悬浮球入口已关闭");
+        }
+    }
+
+    private void toggleNotifyEntry(boolean on) {
+        if (on && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 3);
+        }
+        setEntryNotification(on);
+        prefs().edit().putBoolean("notify", on).apply();
+        appendLog(on ? "通知栏常驻入口已开启" : "通知栏常驻入口已关闭");
+    }
+
+    private void setEntryNotification(boolean on) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (!on) { nm.cancel(2); return; }
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel("shanzai_entry", "快捷入口",
+                        NotificationManager.IMPORTANCE_LOW);
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            PendingIntent pi = PendingIntent.getActivity(this, 1,
+                    new Intent(this, MainActivity.class), flags);
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, "shanzai_entry");
+            else { b = new Notification.Builder(this); b.setPriority(Notification.PRIORITY_LOW); }
+            b.setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("闪载")
+                    .setContentText("点一下打开闪载 · 多线程下载器")
+                    .setOngoing(true)
+                    .setShowWhen(false)
+                    .setContentIntent(pi);
+            nm.notify(2, b.build());
+        } catch (Exception e) {
+            logThrowable("通知栏入口设置失败", e);
+        }
+    }
+
+    private void restoreEntries() {
+        if (prefs().getBoolean("notify", false)) {
+            notifyEntryCheck.setChecked(true);
+            setEntryNotification(true);
+        }
+        if (prefs().getBoolean("float", false) && hasOverlayPermission()) {
+            floatBallCheck.setChecked(true);
+            startService(new Intent(this, FloatBallService.class));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        clipboardReadForResume = false;
+        FloatBallService.setAppForeground(true);
+    }
+
+    /**
+     * Android 10+ 仅在应用窗口获得焦点时允许读取剪贴板；onResume 阶段读取会被系统静默拒绝。
+     * 因此改为在窗口真正获得焦点后读取，且每次回到前台只读取一次。
+     */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus || !activityResumed || clipboardReadForResume) return;
+        clipboardReadForResume = true;
+        if (skipClipboardOnce) {
+            // 本次由分享启动/唤起：不读剪贴板，避免覆盖分享内容
+            skipClipboardOnce = false;
+            return;
+        }
+        autoFillFromClipboard();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        activityResumed = false;
+        FloatBallService.setAppForeground(false);
+    }
+
+    private void refreshControls() {
+        boolean unfinished = hasUnfinished();
+        boolean failed = hasFailed();
+        parseBtn.setEnabled(!downloading);
+        downloadBtn.setEnabled(!downloading && !unfinished);
+        pauseBtn.setEnabled(downloading || unfinished);
+        pauseBtn.setText(downloading && !paused ? "暂停" : "继续");
+        cancelBtn.setEnabled(downloading || unfinished);
+        retryFailedBtn.setVisibility(failed && !downloading ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean hasUnfinished() {
+        for (Task t : tasks) if (t.status != 1) return true;
+        return false;
+    }
+
+    private boolean hasFailed() {
+        for (Task t : tasks) if (t.status == 2) return true;
+        return false;
+    }
+
+    private void appendLog(final String s) {
+        final String line = "[" + new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date()) + "] " + s;
+        synchronized (logLock) {
+            recentLogs.add(line);
+            while (recentLogs.size() > 400) recentLogs.remove(0);
+            try {
+                FileOutputStream out = new FileOutputStream(logFile(), true);
+                out.write((line + "\n").getBytes("UTF-8"));
+                out.close();
+            } catch (Exception ignored) {}
+        }
+        ui.post(new Runnable() {
+            @Override public void run() { logText.append(line + "\n"); }
+        });
+    }
+
+    private void logThrowable(String what, Throwable e) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(what).append(": ").append(e.getClass().getSimpleName())
+                .append(" ").append(String.valueOf(e.getMessage()));
+        StackTraceElement[] st = e.getStackTrace();
+        for (int i = 0; i < st.length && i < 5; i++) {
+            sb.append("\n    at ").append(st[i].toString());
+        }
+        Throwable c = e.getCause();
+        if (c != null) sb.append("\n  caused by: ").append(c.getClass().getSimpleName()).append(" ").append(String.valueOf(c.getMessage()));
+        appendLog(sb.toString());
+    }
+
+    private File logFile() { return new File(getFilesDir(), "runlog.txt"); }
+
+    /** 生成日志报告并导出到下载目录，同时弹出系统分享 */
+    private void exportLog() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("=== 闪载 日志 ===\n");
+            sb.append("版本: 2.4 (versionCode 16)\n");
+            sb.append("设备: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+            sb.append("Android: ").append(Build.VERSION.RELEASE)
+                    .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            sb.append("时间: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date())).append('\n');
+            String curInput = urlInput.getText().toString().trim();
+            if (curInput.length() > 0) {
+                sb.append("最近输入链接: ").append(curInput.length() > 300 ? curInput.substring(0, 300) + "…" : curInput).append('\n');
+            }
+            sb.append("--- 日志开始 ---\n");
+            synchronized (logLock) {
+                if (logFile().exists() && logFile().length() > 0) {
+                    BufferedReader r = new BufferedReader(new FileReader(logFile()));
+                    String line;
+                    StringBuilder all = new StringBuilder();
+                    while ((line = r.readLine()) != null) all.append(line).append('\n');
+                    r.close();
+                    String content = all.toString();
+                    if (content.length() > 200000) content = content.substring(content.length() - 200000);
+                    sb.append(content);
+                } else {
+                    for (String l : recentLogs) sb.append(l).append('\n');
+                }
+            }
+            sb.append("--- 日志结束 ---\n");
+            String report = sb.toString();
+
+            String name = "闪载日志_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date()) + ".txt";
+            boolean saved = saveTextToDownloads(name, report);
+            appendLog("日志已导出" + (saved ? "到下载目录: " + name : "（保存失败）"));
+
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_SUBJECT, "闪载问题反馈日志");
+            send.putExtra(Intent.EXTRA_TEXT, report);
+            startActivity(Intent.createChooser(send, "分享日志给闪载开发者"));
+            if (saved) toast("已保存到下载目录并打开分享");
+        } catch (Exception e) {
+            logThrowable("导出日志失败", e);
+            toast("导出日志失败: " + e.getMessage());
+        }
+    }
+
+    private boolean saveTextToDownloads(String name, String content) {
+        try {
+            byte[] data = content.getBytes("UTF-8");
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return false;
+                OutputStream out = getContentResolver().openOutputStream(uri);
+                out.write(data);
+                out.close();
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                getContentResolver().update(uri, values, null, null);
+                return true;
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                FileOutputStream out = new FileOutputStream(new File(dir, name));
+                out.write(data);
+                out.close();
+                return true;
+            }
+        } catch (Exception e) {
+            logThrowable("日志写入下载目录失败", e);
+            return false;
+        }
+    }
+
+    private void setStatus(final String s) {
+        ui.post(new Runnable() {
+            @Override public void run() { statusText.setText(s); }
+        });
+    }
+
+    private void toast(final String s) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                Toast.makeText(MainActivity.this, s, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    // ---------------- 剪贴板 ----------------
+
+    private String clipboardText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData.Item item = cm.getPrimaryClip().getItemAt(0);
+                if (item != null && item.getText() != null) return item.getText().toString().trim();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void autoFillFromClipboard() {
+        String t = clipboardText();
+        if (t == null) return;
+        t = t.trim();
+        if (t.isEmpty() || t.equals(lastClipboardHandled)) return;
+
+        // 剪贴板是 DeepSeek 分享链接：走现有分享解析流程
+        Matcher dm = DEEPSEEK_SHARE_PATTERN.matcher(t);
+        if (dm.find()) {
+            lastClipboardHandled = t;
+            appendLog("剪贴板识别到 DeepSeek 分享链接");
+            fetchDeepSeekShare(dm.group(1), t);
+            return;
+        }
+
+        // 纯 URL：清理尾部标点后保持直接填入
+        String cleaned = cleanUrl(t);
+        if ((cleaned.startsWith("http://") || cleaned.startsWith("https://"))
+                && cleaned.length() < 2000 && !cleaned.matches(".*\\s.*")) {
+            lastClipboardHandled = t;
+            urlInput.setText(cleaned);
+            return;
+        }
+
+        // 一段文本：提取所有 http(s) 链接，优先安装包/压缩包/GitHub Releases
+        List<String> links = extractClipboardLinks(t);
+        if (links.isEmpty()) {
+            lastClipboardHandled = t;
+            return;
+        }
+        lastClipboardHandled = t;
+        appendLog("剪贴板文本提取到 " + links.size() + " 个链接=" + links);
+        if (links.size() == 1) {
+            urlInput.setText(links.get(0));
+            toast("已从剪贴板识别到链接");
+            return;
+        }
+        showClipboardLinksDialog(links);
+    }
+
+    private static List<String> extractClipboardLinks(String text) {
+        LinkedHashSet<String> all = new LinkedHashSet<>();
+        if (text != null) {
+            Matcher m = SHARE_LINK_PATTERN.matcher(text);
+            while (m.find()) {
+                String link = cleanUrl(m.group());
+                if (link.isEmpty() || isDeepSeekLink(link)) continue;
+                all.add(link);
+            }
+        }
+        List<String> preferred = new ArrayList<>();
+        for (String link : all) {
+            if (isPreferredClipboardLink(link)) preferred.add(link);
+        }
+        return preferred.isEmpty() ? new ArrayList<>(all) : preferred;
+    }
+
+    private static boolean isPreferredClipboardLink(String url) {
+        String l = lower(url);
+        if (l.contains(".apk") || l.contains(".zip") || l.contains(".exe")) return true;
+        return l.contains("github.com/") && l.contains("/releases/");
+    }
+
+    private void showClipboardLinksDialog(final List<String> links) {
+        if (isFinishing() || isDestroyed()) return;
+        final boolean[] checked = new boolean[links.size()];
+        for (int i = 0; i < checked.length; i++) checked[i] = true;
+        new AlertDialog.Builder(this)
+                .setTitle("剪贴板检测到多个链接，请选择（共 " + links.size() + " 个）")
+                .setMultiChoiceItems(links.toArray(new String[0]), checked,
+                        new DialogInterface.OnMultiChoiceClickListener() {
+                            @Override public void onClick(DialogInterface dialog, int which, boolean isChecked) {
+                                checked[which] = isChecked;
+                            }
+                        })
+                .setPositiveButton("填入所选", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        StringBuilder sb = new StringBuilder();
+                        int count = 0;
+                        for (int i = 0; i < links.size(); i++) {
+                            if (!checked[i]) continue;
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(links.get(i));
+                            count++;
+                        }
+                        if (count == 0) {
+                            toast("请至少勾选一个链接");
+                            return;
+                        }
+                        urlInput.setText(sb.toString());
+                        toast("已填入所选链接");
+                        appendLog("剪贴板已填入 " + count + " 个链接");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void pasteFromClipboard() {
+        String t = clipboardText();
+        if (t == null || t.trim().isEmpty()) { toast("剪贴板是空的"); return; }
+        String text = t.trim();
+        Matcher dm = DEEPSEEK_SHARE_PATTERN.matcher(text);
+        if (dm.find()) {
+            lastClipboardHandled = text;
+            appendLog("剪贴板识别到 DeepSeek 分享链接");
+            fetchDeepSeekShare(dm.group(1), text);
+            return;
+        }
+        List<String> links = extractClipboardLinks(text);
+        if (links.isEmpty()) {
+            String one = cleanUrl(text);
+            if (one.startsWith("http://") || one.startsWith("https://")) {
+                urlInput.setText(one);
+                toast("已粘贴");
+            } else {
+                toast("剪贴板里没有可用链接");
+            }
+            return;
+        }
+        lastClipboardHandled = text;
+        if (links.size() == 1) {
+            urlInput.setText(links.get(0));
+            toast("已粘贴");
+            return;
+        }
+        showClipboardLinksDialog(links);
+    }
+
+    // ---------------- 下载历史 ----------------
+
+    private File historyFile() { return new File(getFilesDir(), "history.txt"); }
+
+    private void loadHistory() {
+        historyList.removeAllViews();
+        List<String> lines = new ArrayList<>();
+        try {
+            BufferedReader r = new BufferedReader(new FileReader(historyFile()));
+            String line;
+            while ((line = r.readLine()) != null) if (!line.isEmpty()) lines.add(line);
+            r.close();
+        } catch (Exception ignored) {}
+        if (lines.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("暂无下载记录");
+            t.setTextSize(12);
+            t.setTextColor(TEXT_SUB);
+            historyList.addView(t);
+            return;
+        }
+        int from = Math.max(0, lines.size() - 20);
+        for (int i = lines.size() - 1; i >= from; i--) {
+            final String[] parts = lines.get(i).split("\t");
+            if (parts.length < 3) continue;
+            TextView t = new TextView(this);
+            String size = "";
+            try { size = "  " + human(Long.parseLong(parts[1])); } catch (Exception ignored) {}
+            String time = "";
+            try {
+                time = new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(Long.parseLong(parts[2])));
+            } catch (Exception ignored) {}
+            t.setText("• " + parts[0] + size + "  " + time);
+            t.setTextSize(12);
+            t.setTextColor(TEXT_MAIN);
+            t.setPadding(0, dp(4), 0, dp(4));
+            if (parts.length >= 4) {
+                final String url = parts[3];
+                t.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        urlInput.setText(url);
+                        rootScroll.smoothScrollTo(0, 0);
+                        toast("链接已填入，点「解析链接」或直接下载");
+                    }
+                });
+            }
+            historyList.addView(t);
+        }
+    }
+
+    private void addHistory(String name, long size, String url) {
+        try {
+            FileOutputStream out = new FileOutputStream(historyFile(), true);
+            out.write((name + "\t" + size + "\t" + System.currentTimeMillis() + "\t" + url + "\n")
+                    .getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {}
+        ui.post(new Runnable() {
+            @Override public void run() { loadHistory(); }
+        });
+    }
+
+    private void clearHistory() {
+        historyFile().delete();
+        loadHistory();
+        toast("历史已清空");
+    }
+
+    // ---------------- 会话持久化（断点续传） ----------------
+
+    private File sessionFile() { return new File(getFilesDir(), "session.txt"); }
+
+    private synchronized void saveSession() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append(sessionThreads).append('\t').append(sessionMirrorOn ? 1 : 0).append('\t')
+                    .append(sessionMirrorPrefix).append('\t').append(sessionLimit).append('\n');
+            for (Task t : tasks) {
+                sb.append(t.url).append('\t').append(t.name).append('\t').append(t.size).append('\t')
+                        .append(t.status).append('\t').append(t.rangeOk ? 1 : 0).append('\t');
+                for (int i = 0; i < t.pos.length; i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(t.pos[i]);
+                }
+                // 新增两列（旧版本读 session 时按列数判断，向后兼容）
+                sb.append('\t').append(t.etag == null ? "" : t.etag)
+                        .append('\t').append(t.lastModified == null ? "" : t.lastModified);
+                sb.append('\n');
+            }
+            FileOutputStream out = new FileOutputStream(sessionFile());
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {}
+    }
+
+    private void saveSessionThrottled() {
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastSaveTime < 1000) return;
+            lastSaveTime = now;
+        }
+        saveSession();
+    }
+
+    private boolean loadSession() {
+        tasks.clear();
+        File f = sessionFile();
+        if (!f.exists()) return false;
+        try {
+            BufferedReader r = new BufferedReader(new FileReader(f));
+            String header = r.readLine();
+            if (header == null) { r.close(); return false; }
+            String[] h = header.split("\t");
+            sessionThreads = Integer.parseInt(h[0]);
+            sessionMirrorOn = h.length > 1 && "1".equals(h[1]);
+            sessionMirrorPrefix = h.length > 2 ? h[2] : "";
+            sessionLimit = h.length > 3 ? Long.parseLong(h[3]) : 0;
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                String[] p = line.split("\t");
+                if (p.length < 6) continue;
+                Task t = new Task();
+                t.url = p[0]; t.name = p[1];
+                t.size = Long.parseLong(p[2]);
+                t.status = Integer.parseInt(p[3]);
+                t.rangeOk = "1".equals(p[4]);
+                String[] ps = p[5].split(",");
+                t.pos = new long[ps.length];
+                for (int i = 0; i < ps.length; i++) t.pos[i] = Long.parseLong(ps[i]);
+                if (p.length > 6) t.etag = p[6];              // 旧格式没有这两列，默认为空
+                if (p.length > 7) t.lastModified = p[7];
+                tasks.add(t);
+            }
+            r.close();
+            return !tasks.isEmpty();
+        } catch (Exception e) {
+            tasks.clear();
+            return false;
+        }
+    }
+
+    private void clearSession() {
+        tasks.clear();
+        sessionFile().delete();
+    }
+
+    private File tmpDir() {
+        File d = getExternalFilesDir(null);
+        return d != null ? d : getFilesDir();
+    }
+
+    private File partFile(Task t) {
+        return new File(tmpDir(), t.name + ".part");
+    }
+
+    /** 合并目标：所有分块按序写入该文件，校验通过后 rename 为 partFile */
+    private File mergeFile(Task t) {
+        return new File(tmpDir(), t.name + ".merge");
+    }
+
+    /** 每个分块独立临时文件：name.part.0、name.part.1 … 禁止多线程写同一个文件 */
+    private File chunkFile(Task t, int idx) {
+        return new File(tmpDir(), t.name + ".part." + idx);
+    }
+
+    // ---------------- 网络基础 ----------------
+
+    private HttpURLConnection open(String urlStr, String range) throws IOException {
+        String cur = urlStr;
+        for (int i = 0; i < 8; i++) {
+            URL url = new URL(cur);
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", UA);
+            c.setRequestProperty("Accept", "*/*");
+            if (range != null) c.setRequestProperty("Range", range);
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null) throw new IOException("重定向缺少 Location");
+                cur = new URL(new URL(cur), loc).toString();
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("重定向次数过多");
+    }
+
+    private String fetchText(String urlStr) throws IOException {
+        HttpURLConnection c = open(urlStr, null);
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) throw new IOException("HTTP " + code);
+            InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                total += n;
+                if (total > 4 * 1024 * 1024) break;
+            }
+            in.close();
+            return bos.toString("UTF-8");
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static String lower(String s) { return s == null ? "" : s.toLowerCase(Locale.ROOT); }
+
+    private static long contentLength(HttpURLConnection c) {
+        String v = c.getHeaderField("Content-Length");
+        if (v == null) return -1;
+        try { return Long.parseLong(v.trim()); } catch (NumberFormatException e) { return -1; }
+    }
+
+    private static boolean looksLikeFile(String url) {
+        String path = lower(url.split("[?#]")[0]);
+        for (String ext : FILE_EXTS) if (path.endsWith(ext)) return true;
+        String host = lower(Uri.parse(url).getHost());
+        return host.contains("objects.githubusercontent.com")
+                || host.contains("release-assets.githubusercontent.com")
+                || host.contains("raw.githubusercontent.com")
+                || host.contains("codeload.github.com");
+    }
+
+    private static String nameFromUrl(String url) {
+        try {
+            String path = url.split("[?#]")[0];
+            String seg = path.substring(path.lastIndexOf('/') + 1);
+            seg = URLDecoder.decode(seg, "UTF-8");
+            if (seg.isEmpty()) return "download.bin";
+            return seg.replaceAll("[\\\\/:*?\"<>|]", "_");
+        } catch (Exception e) {
+            return "download.bin";
+        }
+    }
+
+    private long[] probe(String urlStr) {
+        try {
+            HttpURLConnection c = open(urlStr, "bytes=0-0");
+            try {
+                int code = c.getResponseCode();
+                if (code == 206) {
+                    String cr = c.getHeaderField("Content-Range");
+                    if (cr != null && cr.contains("/")) {
+                        String t = cr.substring(cr.lastIndexOf('/') + 1).trim();
+                        if (!t.equals("*")) return new long[]{Long.parseLong(t), 1};
+                    }
+                    return new long[]{-1, 1};
+                } else if (code == 200) {
+                    long len = contentLength(c);
+                    String ar = c.getHeaderField("Accept-Ranges");
+                    return new long[]{len, "bytes".equalsIgnoreCase(ar) ? 1 : 0};
+                }
+                return null;
+            } finally {
+                c.disconnect();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---------------- 解析页面 ----------------
+
+    private void startParse() {
+        String rawInput = urlInput.getText().toString().trim().replace("\r", "");
+        String cleanedInput;
+        if (!rawInput.contains("\n")) {
+            cleanedInput = cleanUrl(rawInput);
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (String line : rawInput.split("\n")) {
+                String l = cleanUrl(line.trim());
+                if (!l.startsWith("http://") && !l.startsWith("https://")) {
+                    String u = extractUrl(l);
+                    if (u != null) l = u;
+                }
+                if (l.isEmpty() || (!l.startsWith("http://") && !l.startsWith("https://"))) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(l);
+            }
+            cleanedInput = sb.toString();
+        }
+        if (!cleanedInput.startsWith("http://") && !cleanedInput.startsWith("https://")) {
+            String u = extractUrl(cleanedInput);
+            if (u != null) cleanedInput = u;
+        }
+        final String input = cleanedInput;
+        if (input.isEmpty()) { toast("请先输入链接"); return; }
+        if (!input.startsWith("http://") && !input.startsWith("https://")) {
+            toast("链接需以 http:// 或 https:// 开头"); return;
+        }
+        candidates.clear();
+        checkBoxes.clear();
+        resultList.removeAllViews();
+        parseBtn.setEnabled(false);
+        setStatus("正在解析…");
+        appendLog("解析: " + (input.length() > 80 ? input.substring(0, 80) + "…" : input));
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    LinkedHashMap<String, Candidate> found = new LinkedHashMap<>();
+                    String[] lines = input.split("\n");
+                    if (lines.length > 1) {
+                        // 批量模式：每行一个直链
+                        for (String line : lines) {
+                            String l = line.trim();
+                            if (l.startsWith("http://") || l.startsWith("https://")) {
+                                addCandidate(found, l, null);
+                            }
+                        }
+                        appendLog("批量模式：识别到 " + found.size() + " 个链接");
+                    } else if (looksLikeFile(input)) {
+                        addCandidate(found, input, null);
+                    } else {
+                        String html = fetchText(input);
+                        String base = input;
+                        Matcher m = Pattern.compile("href=\"([^\"]*releases/expanded_assets/[^\"]+)\"").matcher(html);
+                        List<String> fragments = new ArrayList<>();
+                        while (m.find()) fragments.add(absUrl(base, m.group(1)));
+                        for (String frag : fragments) {
+                            try {
+                                collectLinks(fetchText(frag), frag, found);
+                            } catch (Exception e) {
+                                appendLog("附件列表获取失败: " + e.getMessage());
+                            }
+                        }
+                        collectLinks(html, base, found);
+                        Matcher rm = Pattern.compile("github\\.com/([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(input.split("[?#]")[0]);
+                        if (rm.find()) {
+                            String owner = rm.group(1), repo = rm.group(2);
+                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/main", repo + "-main.zip");
+                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/master", repo + "-master.zip");
+                        }
+                    }
+                    if (found.isEmpty()) {
+                        addCandidate(found, input, null);
+                        appendLog("未发现文件链接，已把输入链接本身作为候选。");
+                    }
+                    int probed = 0;
+                    for (Candidate c : found.values()) {
+                        if (probed >= 20) break;
+                        long[] info = probe(c.url);
+                        if (info != null) c.size = info[0];
+                        probed++;
+                    }
+                    candidates.addAll(found.values());
+                    ui.post(new Runnable() {
+                        @Override public void run() { showCandidates(); }
+                    });
+                    setStatus("解析完成，共 " + candidates.size() + " 个候选，请勾选后下载");
+                } catch (final Exception e) {
+                    setStatus("解析失败");
+                    logThrowable("解析失败 (" + input + ")", e);
+                    toast("解析失败: " + e.getMessage());
+                } finally {
+                    ui.post(new Runnable() {
+                        @Override public void run() { parseBtn.setEnabled(true); }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private String absUrl(String base, String href) {
+        try {
+            return new URL(new URL(base), href.replace("&amp;", "&")).toString();
+        } catch (Exception e) {
+            return href;
+        }
+    }
+
+    private void collectLinks(String html, String base, LinkedHashMap<String, Candidate> found) {
+        // 把脚本里转义的斜杠还原，便于抓取 JSON 里的链接
+
+        String text = html.replace("\\/", "/").replace("&amp;", "&");
+        LinkedHashSet<String> raws = new LinkedHashSet<>();
+        // 常见属性里的链接
+        Matcher m1 = Pattern.compile(
+                "(?:href|src|data-src|data-url|data-video|data-original|data-file|data-href|data-link)\\s*=\\s*[\"']([^\"']+)[\"']")
+                .matcher(text);
+        while (m1.find()) raws.add(m1.group(1).trim());
+        // 页面文本/脚本里出现的裸链接（含 m3u8/mp4 等媒体地址）
+        Matcher m2 = Pattern.compile("https?://[^\\s\"'<>\\\\]+").matcher(text);
+        while (m2.find()) raws.add(m2.group().trim());
+        for (String raw : raws) {
+            while (raw.endsWith(")") || raw.endsWith(",") || raw.endsWith(";")
+                    || raw.endsWith(".") || raw.endsWith("]")) {
+                raw = raw.substring(0, raw.length() - 1);
+            }
+            if (raw.isEmpty() || raw.startsWith("#") || lower(raw).startsWith("javascript:")
+                    || lower(raw).startsWith("data:")) continue;
+            String abs = absUrl(base, raw);
+            if (!abs.startsWith("http")) continue;
+            String l = lower(abs);
+            boolean isFile = looksLikeFile(abs)
+                    || l.contains("/releases/download/")
+                    || l.contains("/archive/refs/")
+                    || (l.contains("github.com/") && l.contains("/archive/"))
+                    || l.contains("download") || l.contains("%e4%b8%8b%e8%bd%bd")
+                    || l.contains("magnet:?");
+            if (isFile) addCandidate(found, abs, null);
+        }
+    }
+
+    private void addCandidate(LinkedHashMap<String, Candidate> found, String url, String name) {
+        if (found.containsKey(url)) return;
+        if (found.size() >= 300) return;
+        found.put(url, new Candidate(url, name != null ? name : nameFromUrl(url), -1));
+    }
+
+    private void showCandidates() {
+        resultList.removeAllViews();
+        checkBoxes.clear();
+        for (final Candidate c : candidates) {
+            CheckBox cb = new CheckBox(this);
+            String size = c.size > 0 ? "  (" + human(c.size) + ")" : "";
+            cb.setText(c.name + size);
+            cb.setTextSize(13);
+            cb.setChecked(true);
+            cb.setPadding(0, dp(4), 0, dp(4));
+            resultList.addView(cb);
+            checkBoxes.add(cb);
+        }
+    }
+
+    private static String human(long b) {
+        if (b < 0) return "未知";
+        if (b < 1024) return b + " B";
+        if (b < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", b / 1024.0);
+        if (b < 1024L * 1024 * 1024) return String.format(Locale.ROOT, "%.1f MB", b / 1024.0 / 1024);
+        return String.format(Locale.ROOT, "%.2f GB", b / 1024.0 / 1024 / 1024);
+    }
+
+    private static String fmtDuration(long sec) {
+        if (sec < 0) return "未知";
+        if (sec < 60) return sec + "秒";
+        if (sec < 3600) return (sec / 60) + "分" + (sec % 60) + "秒";
+        return (sec / 3600) + "小时" + ((sec % 3600) / 60) + "分";
+    }
+
+    // ---------------- 镜像加速 ----------------
+
+    private String applyMirror(String url, boolean enabled, String prefix) {
+        if (!enabled || prefix == null || prefix.trim().isEmpty()) return url;
+        String p = prefix.trim();
+        String l = lower(url);
+        if (l.startsWith("https://github.com/")
+                || l.startsWith("https://raw.githubusercontent.com/")
+                || l.startsWith("https://codeload.github.com/")
+                || l.startsWith("https://objects.githubusercontent.com/")
+                || l.startsWith("https://release-assets.githubusercontent.com/")) {
+            return p + (p.endsWith("/") ? "" : "/") + url;
+        }
+        return url;
+    }
+
+    private boolean isWifi() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected() && ni.getType() == ConnectivityManager.TYPE_WIFI;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------------- 下载控制 ----------------
+
+    private void startDownload() {
+        if (downloading) { toast("已有下载任务进行中"); return; }
+        if (hasUnfinished()) { toast("有未完成任务，请先继续或取消"); return; }
+        List<Candidate> selected = new ArrayList<>();
+        for (int i = 0; i < candidates.size(); i++) {
+            if (checkBoxes.get(i).isChecked()) selected.add(candidates.get(i));
+        }
+        if (selected.isEmpty()) {
+            String input = urlInput.getText().toString().trim();
+            if (input.startsWith("http")) {
+                selected.add(new Candidate(input, nameFromUrl(input), -1));
+            } else {
+                toast("请先解析并勾选要下载的文件"); return;
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+            toast("需要存储权限，请授权后重试");
+            return;
+        }
+        if (wifiCheck.isChecked() && !isWifi()) {
+            toast("已勾选仅 WiFi，当前不是 WiFi 网络"); return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+        }
+        sessionThreads = Integer.parseInt((String) threadSpinner.getSelectedItem());
+        sessionMirrorOn = mirrorCheck.isChecked();
+        sessionMirrorPrefix = mirrorInput.getText().toString();
+        sessionLimit = LIMITS[limitSpinner.getSelectedItemPosition()];
+
+        tasks.clear();
+        for (Candidate c : selected) {
+            Task t = new Task();
+            t.url = c.url; t.name = c.name; t.size = c.size; t.status = 0;
+            t.rangeOk = false;
+            t.pos = new long[]{0};
+            tasks.add(t);
+        }
+        appendLog("开始下载 " + tasks.size() + " 个文件，线程 " + sessionThreads
+                + (sessionMirrorOn ? "，镜像开" : "")
+                + (sessionLimit > 0 ? "，限速 " + human(sessionLimit) + "/s" : ""));
+        saveSession();
+        runSession();
+    }
+
+    private void doPause() {
+        if (!downloading) return;
+        paused = true;
+        appendLog("正在暂停…");
+    }
+
+    private void doResume() {
+        if (downloading) return;
+        if (!hasUnfinished()) { toast("没有可继续的任务"); return; }
+        if (wifiCheck.isChecked() && !isWifi()) {
+            toast("已勾选仅 WiFi，当前不是 WiFi 网络"); return;
+        }
+        for (Task t : tasks) {
+            if (t.status == 2) { t.status = 0; t.resetPos(); }
+            if (!t.rangeOk && t.status == 0) t.pos[0] = 0; // 不支持 Range 的只能重下
+        }
+        appendLog("继续下载");
+        saveSession();
+        runSession();
+    }
+
+    private void retryFailed() {
+        if (downloading) return;
+        for (Task t : tasks) {
+            if (t.status == 2) { t.status = 0; t.resetPos(); }
+        }
+        saveSession();
+        runSession();
+    }
+
+    private void doCancel() {
+        cancelled = true;
+        if (!downloading) {
+            cleanupParts();
+            clearSession();
+            setStatus("已取消");
+            refreshControls();
+        } else {
+            appendLog("正在取消…");
+        }
+    }
+
+    private void cleanupParts() {
+        for (Task t : tasks) deleteTaskTemp(t);
+    }
+
+    private void startDlService() {
+        Intent i = new Intent(this, DownloadService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+    }
+
+    private void runSession() {
+        cancelled = false;
+        paused = false;
+        downloading = true;
+        throttle = new Throttle(sessionLimit);
+        totalBytes = 0;
+        long done = 0;
+        for (Task t : tasks) {
+            if (t.size > 0) totalBytes += t.size;
+            done += t.downloaded();
+        }
+        doneBytes.set(done);
+        progressBar.setProgress(totalBytes > 0 ? (int) Math.min(1000, done * 1000 / totalBytes) : 0);
+        startDlService();
+        ui.post(new Runnable() {
+            @Override public void run() { refreshControls(); }
+        });
+
+        final Runnable ticker = new Runnable() {
+            @Override public void run() {
+                if (!downloading) return;
+                long now = System.currentTimeMillis();
+                long d = doneBytes.get();
+                double speed = 0;
+                if (lastTickTime > 0 && now > lastTickTime) {
+                    speed = (d - lastTickBytes) * 1000.0 / (now - lastTickTime);
+                }
+                lastTickBytes = d;
+                lastTickTime = now;
+                String pct = totalBytes > 0
+                        ? String.format(Locale.ROOT, "%.1f%%", d * 100.0 / totalBytes)
+                        : human(d);
+                String eta = "";
+                if (speed > 0 && totalBytes > d) {
+                    eta = "  剩余约" + fmtDuration((long) ((totalBytes - d) / speed));
+                }
+                String s = currentFile + "  " + pct + "  " + human((long) speed) + "/s" + eta;
+                statusText.setText(s);
+                if (totalBytes > 0) {
+                    progressBar.setProgress((int) Math.min(1000, d * 1000 / totalBytes));
+                }
+                DownloadService.update(MainActivity.this, s,
+                        totalBytes > 0 ? (int) Math.min(1000, d * 1000 / totalBytes) : 0,
+                        totalBytes > 0 ? 1000 : 0, true);
+                ui.postDelayed(this, 500);
+            }
+        };
+        lastTickTime = 0;
+        lastTickBytes = doneBytes.get();
+        ui.postDelayed(ticker, 500);
+
+        pool = Executors.newFixedThreadPool(sessionThreads + 1);
+        pool.submit(new Runnable() {
+            @Override public void run() {
+                int ok = 0, fail = 0;
+                long start = System.currentTimeMillis();
+                for (Task t : tasks) {
+                    if (cancelled || paused) break;
+                    if (t.status == 1) { ok++; continue; }
+                    currentFile = t.name;
+                    try {
+                        downloadTask(t);
+                        if (cancelled || paused) break;
+                        t.status = 1;
+                        ok++;
+                        saveSession();
+                        addHistory(t.name, t.size, t.url);
+                        appendLog("✔ " + t.name + " 已保存到下载目录");
+                    } catch (Exception e) {
+                        if (cancelled || paused) break;
+                        t.status = 2;
+                        fail++;
+                        saveSession();
+                        appendLog("✘ " + t.name + " 失败：" + e.getMessage());
+                        logThrowable("下载失败 " + t.url, e);
+                    }
+                }
+                final boolean wasPaused = paused;
+                final boolean wasCancelled = cancelled;
+                final int fok = ok, ffail = fail;
+                final long elapsed = System.currentTimeMillis() - start;
+                final long bytes = doneBytes.get();
+                downloading = false;
+
+                if (wasCancelled) {
+                    cleanupParts();
+                    clearSession();
+                } else if (wasPaused) {
+                    for (Task t : tasks) {
+                        if (!t.rangeOk && t.status == 0) t.pos[0] = 0;
+                    }
+                    saveSession();
+                } else if (!hasUnfinished()) {
+                    cleanupParts();
+                    clearSession();
+                } else {
+                    saveSession();
+                }
+                DownloadService.stop(MainActivity.this);
+
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        String msg;
+                        if (wasCancelled) {
+                            msg = "已取消";
+                        } else if (wasPaused) {
+                            msg = "已暂停，进度已保存，点「继续」接着下";
+                        } else {
+                            msg = "全部完成。成功 " + fok + " 个，失败 " + ffail + " 个";
+                            if (elapsed > 0 && bytes > 0) {
+                                msg += "，平均 " + human(bytes * 1000 / elapsed) + "/s";
+                            }
+                            if (ffail == 0 && totalBytes > 0) progressBar.setProgress(1000);
+                            if (ffail == 0) {
+                                DownloadService.update(MainActivity.this, "下载完成：" + fok + " 个文件", 0, 0, false);
+                            }
+                        }
+                        statusText.setText(msg);
+                        if (!wasCancelled && !wasPaused) {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                        }
+                        refreshControls();
+                    }
+                });
+            }
+        });
+    }
+
+    // ---------------- GitHub Release 直链解析 ----------------
+
+    private static class ReleaseLink {
+        final String owner, repo, tag, requestedName;
+        ReleaseLink(String owner, String repo, String tag, String requestedName) {
+            this.owner = owner; this.repo = repo; this.tag = tag; this.requestedName = requestedName;
+        }
+        boolean isLatest() { return tag == null || tag.isEmpty(); }
+    }
+
+    private static class ReleaseAsset {
+        final String name, url;
+        final long size;
+        ReleaseAsset(String name, String url, long size) { this.name = name; this.url = url; this.size = size; }
+    }
+
+    /** 若 URL 带镜像前缀，剥离出原始 github.com 地址 */
+    private static String stripMirrorPrefix(String url) {
+        if (url == null) return "";
+        String u = url.trim();
+        int i = u.indexOf("github.com/");
+        if (i > 0 && !u.startsWith("https://github.com/") && !u.startsWith("http://github.com/")) {
+            return "https://" + u.substring(i);
+        }
+        return u;
+    }
+
+    /** 识别 /releases/latest/download/{name} 与 /releases/download/{tag}/{name}，忽略 query */
+    private static ReleaseLink parseReleaseLink(String url) {
+        try {
+            String u = url.trim().split("[?#]")[0];
+            Matcher m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/download/([^/]+)/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, URLDecoder.decode(m.group(3), "UTF-8"));
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), URLDecoder.decode(m.group(3), "UTF-8"), URLDecoder.decode(m.group(4), "UTF-8"));
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** 直连 GET 文本（不走镜像、不带 Range），失败重试 retries 次 */
+    private String httpGetText(String urlStr, String accept, int retries) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt <= retries; attempt++) {
+            try {
+                return httpGetTextOnce(urlStr, accept);
+            } catch (IOException e) {
+                last = e;
+                if (attempt < retries) {
+                    try { Thread.sleep(600L * (attempt + 1)); } catch (InterruptedException ignored) {}
+                }
+            }
+        }
+        throw last;
+    }
+
+    private String httpGetTextOnce(String urlStr, String accept) throws IOException {
+        String cur = urlStr;
+        for (int i = 0; i < 6; i++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(cur).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(18000);
+            c.setReadTimeout(18000);
+            String ua = (accept != null && accept.contains("application/vnd.github")) ? "Shanzai/2.3" : UA;
+            c.setRequestProperty("User-Agent", ua);
+            c.setRequestProperty("Accept", accept);
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null) throw new IOException("重定向缺少 Location");
+                cur = new URL(new URL(cur), loc).toString();
+                continue;
+            }
+            try {
+                if (code != 200) throw new IOException("HTTP " + code);
+                InputStream in = c.getInputStream();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                    if (total > 2 * 1024 * 1024) break; // 限制 2MB，防止异常页面占内存
+                }
+                in.close();
+                return bos.toString("UTF-8");
+            } finally {
+                c.disconnect();
+            }
+        }
+        throw new IOException("重定向次数过多");
+    }
+
+    /** 获取页面：先走镜像（如开启），镜像失败退回直连 */
+    private String fetchWithMirrorFallback(String url) throws IOException {
+        String m = applyMirror(url, sessionMirrorOn, sessionMirrorPrefix);
+        try {
+            return httpGetText(m, "text/html", 2);
+        } catch (IOException e) {
+            if (!m.equals(url)) {
+                appendLog("镜像解析页面失败，改用直连: " + e.getMessage());
+                return httpGetText(url, "text/html", 2);
+            }
+            throw e;
+        }
+    }
+
+    /** 获取 Release 资产列表：优先 GitHub API（直连），失败回退 HTML（可走镜像） */
+    private List<ReleaseAsset> fetchReleaseAssets(ReleaseLink rl, String[] outTag) throws IOException {
+        // a) API 直连
+        try {
+            String api = "https://api.github.com/repos/" + rl.owner + "/" + rl.repo + "/releases/"
+                    + (rl.isLatest() ? "latest" : "tags/" + rl.tag);
+            String json = httpGetText(api, "application/vnd.github+json", 2);
+            JSONObject obj = new JSONObject(json);
+            outTag[0] = obj.optString("tag_name", rl.tag == null ? "" : rl.tag);
+            JSONArray arr = obj.optJSONArray("assets");
+            List<ReleaseAsset> list = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    String name = o.optString("name", "");
+                    String url = o.optString("browser_download_url", "");
+                    long size = o.optLong("size", -1);
+                    if (!name.isEmpty() && !url.isEmpty()) list.add(new ReleaseAsset(name, url, size));
+                }
+            }
+            if (!list.isEmpty()) return list;
+            throw new IOException("API 返回的资产列表为空");
+        } catch (Exception apiErr) {
+            appendLog("GitHub API 解析失败(" + apiErr.getMessage() + ")，改用页面解析");
+        }
+        // b) HTML 回退
+        String tag = rl.isLatest() ? null : rl.tag;
+        if (rl.isLatest()) {
+            String page = fetchWithMirrorFallback("https://github.com/" + rl.owner + "/" + rl.repo + "/releases/latest");
+            Matcher m = Pattern.compile("releases/tag/([^\"?#/]+)").matcher(page);
+            if (m.find()) tag = m.group(1);
+            if (tag == null) throw new IOException("未能从页面识别最新 Release 版本号");
+        }
+        outTag[0] = tag;
+        String frag = "https://github.com/" + rl.owner + "/" + rl.repo + "/releases/expanded_assets/" + tag;
+        String html = fetchWithMirrorFallback(frag);
+        List<ReleaseAsset> list = new ArrayList<>();
+        Matcher hm = Pattern.compile("href=\"([^\"]*/releases/download/[^\"]+)\"").matcher(html);
+        while (hm.find()) {
+            String href = hm.group(1).replace("&amp;", "&");
+            String abs = href.startsWith("http") ? href : "https://github.com" + href;
+            String name = nameFromUrl(abs);
+            if (!name.isEmpty()) list.add(new ReleaseAsset(name, abs, -1));
+        }
+        if (list.isEmpty()) throw new IOException("页面中未找到 Release 资产");
+        return list;
+    }
+
+    private static String assetNames(List<ReleaseAsset> assets) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < assets.size() && i < 6; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(assets.get(i).name);
+        }
+        if (assets.size() > 6) sb.append(" 等" + assets.size() + "个");
+        return sb.toString();
+    }
+
+    /** 按需求名匹配真实资产：精确 → latest 核心词 → 模糊唯一候选；失败抛出带候选列表的异常 */
+    private static ReleaseAsset matchReleaseAsset(List<ReleaseAsset> assets, String requestedName) throws IOException {
+        String req = requestedName == null ? "" : requestedName;
+        String lreq = lower(req);
+        for (ReleaseAsset a : assets) if (a.name.equalsIgnoreCase(req)) return a;
+        int dot = lreq.lastIndexOf('.');
+        String ext = dot >= 0 ? lreq.substring(dot) : "";
+        String core = dot >= 0 ? lreq.substring(0, dot) : lreq;
+        boolean isLatest = core.contains("latest");
+        if (isLatest) {
+            core = core.replace("latest", "");
+            core = core.replaceAll("^[-_.]+", "").replaceAll("[-_.]+$", "");
+        }
+        if (core.isEmpty()) {
+            throw new IOException("最新 Release 中未找到 " + req + "；候选：" + assetNames(assets));
+        }
+        List<ReleaseAsset> cands = new ArrayList<>();
+        for (ReleaseAsset a : assets) {
+            String an = lower(a.name);
+            if (!an.endsWith(ext)) continue;
+            if (!an.contains(core)) continue;
+            cands.add(a);
+        }
+        if (cands.isEmpty()) {
+            throw new IOException("最新 Release 中未找到 " + req + "；候选：" + assetNames(assets));
+        }
+        if (cands.size() == 1) return cands.get(0);
+        if (isLatest) {
+            List<ReleaseAsset> rel = new ArrayList<>();
+            for (ReleaseAsset a : cands) {
+                String an = lower(a.name);
+                if (an.contains("-release.") || an.contains("release")) rel.add(a);
+            }
+            if (rel.size() == 1) return rel.get(0);
+            if (rel.size() > 1) cands = rel;
+            long max = -1; ReleaseAsset best = null; boolean tie = false;
+            for (ReleaseAsset a : cands) {
+                if (a.size > max) { max = a.size; best = a; tie = false; }
+                else if (a.size == max && max > 0) tie = true;
+            }
+            if (best != null && max > 0 && !tie) return best;
+        }
+        throw new IOException("未找到与 " + req + " 对应的唯一资产，请改用 Release 页面链接解析选择；候选：" + assetNames(cands));
+    }
+
+    /** 解析并匹配 Release 资产 */
+    private ReleaseAsset resolveReleaseAsset(ReleaseLink rl) throws IOException {
+        String[] tagOut = new String[]{rl.tag == null ? "" : rl.tag};
+        List<ReleaseAsset> assets = fetchReleaseAssets(rl, tagOut);
+        return matchReleaseAsset(assets, rl.requestedName);
+    }
+
+    /** 把解析结果应用到任务：真实 URL、真实文件名、大小 */
+    private void applyResolvedAsset(Task t, ReleaseLink rl, ReleaseAsset a) {
+        if (a.name != null && !a.name.isEmpty() && !a.name.equals(t.name)) {
+            t.name = a.name;
+        }
+        t.url = a.url;
+        if (a.size > 0 && t.size <= 0) t.size = a.size;
+        t.releaseRetryDone = true;
+        appendLog("已将 " + rl.requestedName + " 自动匹配为 " + a.name);
+    }
+
+    // ---------------- 下载引擎 ----------------
+
+    /** 服务器忽略 Range（返回200整文件）时抛出，用于降级单流 */
+    private static class NoRangeException extends IOException {
+        NoRangeException(String m) { super(m); }
+    }
+
+    /** 404/403 等不可恢复错误：立即失败，不重试 */
+    private static class FatalHttpException extends IOException {
+        FatalHttpException(String m) { super(m); }
+    }
+
+    /** 重试次数用尽或数据不完整：明确失败，原因上报界面与通知 */
+    private static class RetryExhaustedException extends IOException {
+        RetryExhaustedException(String m) { super(m); }
+    }
+
+
+    private static void checkFatalHttp(int code) throws FatalHttpException {
+        if (code == 404 || code == 410) {
+            throw new FatalHttpException("文件不存在（HTTP " + code + "）：链接可能已失效，请改用 Release 页面链接解析后选择文件");
+        }
+        if (code == 401 || code == 403) {
+            throw new FatalHttpException("服务器拒绝访问（HTTP " + code + "）：需要登录或链接已过期");
+        }
+    }
+
+    private static boolean hasFatalHttp(Throwable e) {
+        Throwable t = e;
+        while (t != null) {
+            if (t instanceof FatalHttpException) return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private static boolean hasNoRange(Throwable e) {
+        Throwable t = e;
+        while (t != null) {
+            if (t instanceof NoRangeException) return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private void downloadTask(Task t) throws Exception {
+        t.aborted = false;
+        t.releaseRetryDone = false;
+        // 下载前先识别 GitHub Release 直链并解析出真实资产（latest/指定tag 两种形式）
+        ReleaseLink rl = parseReleaseLink(stripMirrorPrefix(t.url));
+        if (rl != null) {
+            try {
+                ReleaseAsset a = resolveReleaseAsset(rl);
+                if (a != null) applyResolvedAsset(t, rl, a);
+            } catch (Exception e) {
+                appendLog("Release 解析提示: " + e.getMessage());
+            }
+        }
+        try {
+            downloadTaskInner(t);
+        } catch (Exception e) {
+            // 原始链接下载仍 404 且属于 Release 直链、尚未二次解析：再解析重试一次
+            if (rl != null && hasFatalHttp(e) && !t.releaseRetryDone) {
+                t.releaseRetryDone = true;
+                appendLog("下载返回 404，重新解析 Release 资产后重试: " + t.name);
+                ReleaseAsset a = resolveReleaseAsset(rl);
+                applyResolvedAsset(t, rl, a);
+                downloadTaskInner(t);
+            } else {
+                throw e;
+            }
+        }
+    }
+
+    private void downloadTaskInner(Task t) throws Exception {
+        t.generation++;   // 让上一轮（可能仍残留）的线程自动失效
+        String mirrorUrl = applyMirror(t.url, sessionMirrorOn, sessionMirrorPrefix);
+        final String directUrl = t.url;
+        long[] info = probe(mirrorUrl);
+        if (info == null && !mirrorUrl.equals(directUrl)) {
+            appendLog("镜像不可用，退回直连: " + t.name);
+            mirrorUrl = directUrl;
+            info = probe(directUrl);
+        }
+        long size = info != null ? info[0] : -1;
+        boolean rangeOk = info != null && info[1] == 1 && size > 0;
+        if (size > 0 && t.size > 0 && size != t.size) {
+            // 远端文件变了：旧的分块/临时文件全部作废，从头下载
+            long old = t.size;
+            t.size = size;
+            t.resetPos();
+            t.etag = "";
+            t.lastModified = "";
+            deleteTaskTemp(t);
+            totalBytes += (size - old);
+        }
+        if (size > 0 && t.size <= 0) {
+            t.size = size;
+            totalBytes += size;
+        }
+        t.rangeOk = rangeOk;
+        int effThreads = sessionThreads;
+        if (!mirrorUrl.equals(directUrl) && effThreads > 4) {
+            effThreads = 4;
+            appendLog("镜像模式并发降为4，减少被断流: " + t.name);
+        }
+        if (rangeOk && t.chunks() == 1 && effThreads > 1 && t.pos[0] == 0) {
+            t.pos = new long[effThreads];
+            t.resetPos();
+        }
+        File tmp = partFile(t);
+        File parent = tmp.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+
+        boolean multi = rangeOk && t.chunks() > 1;
+        if (multi) {
+            migrateLegacyPart(t);   // 兼容旧会话：把旧版单个 .part 的多块进度拆到 part.N
+            alignChunkFiles(t);     // 分块文件长度与 session 里的 pos 对齐，避免空洞
+            List<Integer> todo = new ArrayList<>();
+            for (int i = 0; i < t.chunks(); i++) {
+                if (t.pos[i] <= t.end(i)) todo.add(i);
+            }
+            List<Future<?>> futures = new ArrayList<>();
+            final CountDownLatch chunkDone = new CountDownLatch(todo.size());
+            final String fMirror = mirrorUrl, fDirect = directUrl;
+            for (final int idx : todo) {
+                futures.add(pool.submit(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            downloadRange(t, idx, fMirror, fDirect, chunkFile(t, idx));
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        } finally {
+                            chunkDone.countDown();
+                        }
+                    }
+                }));
+            }
+            Exception chunkError = null;
+            boolean interrupted = false;
+            try {
+                for (Future<?> f : futures) {
+                    try {
+                        f.get();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        interrupted = true;
+                        break;
+                    } catch (CancellationException ce) {
+                        interrupted = true;
+                        break;
+                    } catch (ExecutionException ee) {
+                        Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                        if (hasNoRange(cause)) {
+                            chunkError = new NoRangeException("服务器不支持分块");
+                        } else if (hasFatalHttp(cause)) {
+                            chunkError = new FatalHttpException(rootMsg(cause));
+                        } else {
+                            chunkError = new IOException("分块下载失败: " + rootMsg(cause));
+                        }
+                        break;
+                    }
+                }
+            } finally {
+                // 关键：任何退出路径都要让所有分块线程先真正结束，之后才允许降级单流写文件
+                if (chunkError != null || interrupted || paused || cancelled) {
+                    t.aborted = true;
+                    for (Future<?> f : futures) {
+                        if (!f.isDone()) f.cancel(true);
+                    }
+                    awaitChunksQuietly(chunkDone, t);
+                }
+            }
+            if (interrupted || paused || cancelled) return;
+            if (chunkError != null) {
+                if (hasNoRange(chunkError)) {
+                    // 服务器不支持分块：丢弃分块数据并彻底降级单流
+                    appendLog("服务器不支持分块，改单流下载: " + t.name);
+                    long dl = t.downloaded();
+                    if (dl > 0) doneBytes.addAndGet(-dl);
+                    t.rangeOk = false;
+                    t.pos = new long[]{0};
+                    t.aborted = false;
+                    t.etag = "";
+                    t.generation++;   // 残留分块线程即使还活着也会因代次不符直接退出
+                    deleteChunkFiles(t);
+                    multi = false;
+                } else if (hasFatalHttp(chunkError)) {
+                    throw new FatalHttpException(rootMsg(chunkError));
+                } else {
+                    throw new IOException(rootMsg(chunkError));
+                }
+            }
+        }
+        if (multi) {
+            mergeChunks(t);   // 各分块 → name.merge → 长度校验 → rename 为 name.part
+        } else {
+            if (t.pos[0] > 0 && !t.rangeOk) {
+                doneBytes.addAndGet(-t.pos[0]);
+                t.pos[0] = 0;
+            }
+            if (cancelled || paused) return;
+            singleStream(t, mirrorUrl, directUrl, tmp);
+        }
+        if (cancelled || paused) return;
+        // 统一成功出口：校验通过才发布；校验失败抛异常，调用方置失败态且不写历史
+        finalizeTask(t, tmp);
+    }
+
+    /** 单流下载：续传、失败重试（上限 MAX_RETRY）、镜像失败切直连、结束必须做长度校验 */
+    private void singleStream(Task t, String mirrorUrl, String directUrl, File tmp) throws Exception {
+        final int gen = t.generation;
+        String url = mirrorUrl;
+        int retry = 0;
+        boolean switched = false;
+        while (true) {
+            if (isChunkStopped(t, gen)) return;
+            HttpURLConnection conn = null;
+            try {
+                long pos = t.pos[0];
+                conn = open(url, pos > 0 ? "bytes=" + pos + "-" : null);
+                int code = conn.getResponseCode();
+                noteValidators(t, conn);
+                if (code == 200 && pos > 0) {
+                    doneBytes.addAndGet(-pos);
+                    pos = 0;
+                    t.pos[0] = 0;
+                }
+                if (code != 200 && code != 206) {
+                    checkFatalHttp(code);
+                    throw new IOException("HTTP " + code);
+                }
+                long expected = -1;
+                if (code == 206) {
+                    checkRangeStart(conn, pos);
+                    long total = parseContentRangeTotal(conn);
+                    if (total > 0) expected = total;
+                } else {
+                    long len = contentLength(conn);
+                    if (len > 0) expected = len;
+                }
+                if (expected > 0) {
+                    if (t.size <= 0) {
+                        t.size = expected;
+                        totalBytes += expected;
+                    } else if (t.size != expected) {
+                        throw new IOException("远端文件长度变化（" + t.size + " -> " + expected + "），请重新解析后下载");
+                    }
+                }
+                InputStream in = conn.getInputStream();
+                RandomAccessFile raf = new RandomAccessFile(tmp, "rw");
+                try {
+                    if (pos == 0) raf.setLength(0);
+                    raf.seek(pos);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (isChunkStopped(t, gen)) return;
+                        int w = n;
+                        if (t.size > 0) {
+                            long remain = t.size - pos;
+                            if (remain <= 0) break;
+                            if (w > remain) w = (int) remain;
+                        }
+                        raf.write(buf, 0, w);
+                        pos += w;
+                        t.pos[0] = pos;
+                        doneBytes.addAndGet(w);
+                        throttle.consume(w);
+                        saveSessionThrottled();
+                    }
+                    try { raf.getFD().sync(); } catch (Exception ignored) {}
+                } finally {
+                    try { raf.close(); } catch (Exception ignored) {}
+                    try { in.close(); } catch (Exception ignored) {}
+                }
+                if (t.size > 0) {
+                    if (pos != t.size) {
+                        throw new IOException("单流数据不完整：已写入 " + pos + " / " + t.size + " 字节");
+                    }
+                } else {
+                    if (pos <= 0) throw new IOException("单流未读到任何数据");
+                    t.size = pos;   // 长度未知：以实际收到字节为准，至少保证 > 0
+                }
+                return;
+            } catch (FatalHttpException e) {
+                throw e;
+            } catch (Exception e) {
+                if (isChunkStopped(t, gen)) return;
+                retry++;
+                if (!switched && retry >= 2 && !url.equals(directUrl)) {
+                    url = directUrl;
+                    switched = true;
+                    retry = 0;
+                    appendLog("单流切换直连: " + t.name);
+                    continue;
+                }
+                if (retry > MAX_RETRY) {
+                    throw new RetryExhaustedException("单流重试 " + MAX_RETRY + " 次仍失败（" + t.name + "）：" + rootMsg(e));
+                }
+                appendLog("单流重试(" + retry + "/" + MAX_RETRY + ") " + t.name + " @" + t.pos[0] + " : " + rootMsg(e));
+                if (!backoffSleep(null, retry)) return;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+    }
+
+    private static String rootMsg(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null) t = t.getCause();
+        return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+    }
+
+    /** 下载任务 t 的第 idx 块到独立临时文件（file = name.part.idx）。
+     *  服务器忽略 Range 抛 NoRangeException；超过 MAX_RETRY 抛 RetryExhaustedException。 */
+    private void downloadRange(Task t, int idx, String mirrorUrl, String directUrl, File file) throws Exception {
+        final int gen = t.generation;
+        final long start = t.start(idx);
+        final long end = t.end(idx);
+        String url = mirrorUrl;
+        int retry = 0;
+        boolean switched = false;
+        RandomAccessFile raf = new RandomAccessFile(file, "rw");
+        try {
+            if (t.pos[idx] <= start) {
+                try { raf.setLength(0); } catch (Exception ignored) {}
+            }
+            while (t.pos[idx] <= end) {
+                if (isChunkStopped(t, gen)) return;
+                HttpURLConnection conn = null;
+                try {
+                    long from = t.pos[idx];
+                    conn = open(url, "bytes=" + from + "-" + end);
+                    int code = conn.getResponseCode();
+                    if (code == 200) throw new NoRangeException("服务器忽略Range");
+                    if (code != 206) {
+                        checkFatalHttp(code);
+                        throw new IOException("HTTP " + code);
+                    }
+                    checkRangeStart(conn, from);
+                    noteValidators(t, conn);
+                    InputStream in = conn.getInputStream();
+                    long got = 0;
+                    try {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while (t.pos[idx] <= end && (n = in.read(buf)) > 0) {
+                            if (isChunkStopped(t, gen)) return;
+                            long remain = end - t.pos[idx] + 1;
+                            int w = (int) Math.min(n, remain);
+                            raf.seek(t.pos[idx] - start);
+                            raf.write(buf, 0, w);
+                            t.pos[idx] += w;
+                            got += w;
+                            doneBytes.addAndGet(w);
+                            throttle.consume(w);
+                            saveSessionThrottled();
+                        }
+                    } finally {
+                        try { raf.getFD().sync(); } catch (Exception ignored) {}
+                        try { in.close(); } catch (Exception ignored) {}
+                    }
+                    if (t.pos[idx] > end) return;   // 本块完成
+                    // 服务器提前结束但没到本块末尾：算一次失败，走退避重试，绝不能直接重连热循环
+                    throw new IOException("分块数据不完整（块" + (idx + 1) + " 还剩 "
+                            + (end - t.pos[idx] + 1) + " 字节，本次收到 " + got + "）");
+                } catch (NoRangeException e) {
+                    throw e;
+                } catch (FatalHttpException e) {
+                    throw e;
+                } catch (Exception e) {
+                    if (isChunkStopped(t, gen)) return;
+                    retry++;
+                    if (!switched && retry >= 2 && !url.equals(directUrl)) {
+                        url = directUrl;
+                        switched = true;
+                        retry = 0;
+                        appendLog("分块切换直连: " + t.name + " 块" + (idx + 1));
+                        continue;
+                    }
+                    if (retry > MAX_RETRY) {
+                        throw new RetryExhaustedException("分块重试 " + MAX_RETRY + " 次仍失败（"
+                                + t.name + " 块" + (idx + 1) + "）：" + rootMsg(e));
+                    }
+                    appendLog("分块重试(" + retry + "/" + MAX_RETRY + ") " + t.name
+                            + " 块" + (idx + 1) + " @" + t.pos[idx] + " : " + rootMsg(e));
+                    if (!backoffSleep(t, retry)) return;
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        } finally {
+            try { raf.getFD().sync(); } catch (Exception ignored) {}
+            try { raf.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 发布到公共下载目录：API>=29 走 MediaStore IS_PENDING 并复核字节数；API<29 同目录 .tmp 后 renameTo */
+    private void publishToDownloads(File tmp, String name, long expectedLen) throws IOException {
+        if (expectedLen <= 0) throw new IOException("待发布文件为空");
+        if (Build.VERSION.SDK_INT >= 29) {
+            Uri uri = null;
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, uniqueName(name));
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+                uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new IOException("无法在下载目录创建条目");
+                OutputStream out = getContentResolver().openOutputStream(uri);
+                if (out == null) throw new IOException("无法打开下载目录输出流");
+                long written;
+                try {
+                    written = copyAndCount(tmp, out);
+                    out.flush();
+                } finally {
+                    try { out.close(); } catch (Exception ignored) {}
+                }
+                if (written != expectedLen) {
+                    throw new IOException("写入下载目录的字节数不符：期望 " + expectedLen + "，实际 " + written);
+                }
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                int rows = getContentResolver().update(uri, values, null, null);
+                if (rows <= 0) throw new IOException("无法提交下载目录条目");
+                uri = null;   // 提交成功，不在 finally 里删除
+            } finally {
+                if (uri != null) {
+                    try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
+                    appendLog("下载目录残留条目已清理: " + name);
+                }
+            }
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
+            File dst = new File(dir, uniqueName(name));
+            File tmpOut = new File(dir, dst.getName() + ".tmp");
+            boolean ok = false;
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(tmpOut);
+                long written = copyAndCount(tmp, out);
+                out.flush();
+                try { out.getFD().sync(); } catch (Exception ignored) {}
+                out.close();
+                out = null;
+                if (written != expectedLen) {
+                    throw new IOException("写入下载目录的字节数不符：期望 " + expectedLen + "，实际 " + written);
+                }
+                if (dst.exists() && !dst.delete()) throw new IOException("无法覆盖同名文件: " + dst.getName());
+                if (!tmpOut.renameTo(dst)) throw new IOException("重命名失败: " + dst.getName());
+                ok = true;
+            } finally {
+                if (out != null) {
+                    try { out.close(); } catch (Exception ignored) {}
+                }
+                if (!ok && tmpOut.exists()) {
+                    try { tmpOut.delete(); } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    private String uniqueName(String name) {
+        int dot = name.lastIndexOf('.');
+        String stamp = String.valueOf(System.currentTimeMillis() % 100000);
+        if (dot > 0) return name.substring(0, dot) + "_" + stamp + name.substring(dot);
+        return name + "_" + stamp;
+    }
+
+
+
+    // ---------------- 第一批新增：校验 / 重试 / 合并 / 清理 ----------------
+
+    /** 暂停、取消、分块中止、线程中断的统一判断 */
+    private boolean isStopped(Task t) {
+        if (cancelled || paused) return true;
+        if (t != null && t.aborted) return true;
+        return Thread.currentThread().isInterrupted();
+    }
+
+    /** 分块/单流线程是否已失效：暂停取消、被中止、线程中断，或任务代次已变（新一轮/已降级） */
+    private boolean isChunkStopped(Task t, int gen) {
+        return isStopped(t) || t.generation != gen;
+    }
+
+    /** 指数退避 + 随机抖动；可被暂停/取消/中断打断，被打断返回 false */
+    private boolean backoffSleep(Task t, int retry) {
+        int shift = Math.max(0, Math.min(retry - 1, 4));
+        long delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS << shift);
+        long jitter = (long) (Math.random() * RETRY_JITTER_MS);
+        long deadline = System.currentTimeMillis() + delay + jitter;
+        while (true) {
+            if (isStopped(t)) return false;
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) return true;
+            try {
+                Thread.sleep(Math.min(200L, left));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    /** 等待本任务的全部分块线程真正退出 */
+    private void awaitChunksQuietly(CountDownLatch latch, Task t) {
+        if (latch == null) return;
+        boolean done = false;
+        try {
+            done = latch.await(35, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        if (!done) appendLog("警告：分块线程等待超时，已放弃该分块数据: " + t.name);
+    }
+
+    /** 记录服务端 ETag / Last-Modified（第一批只记录，用于续传比对与问题排查） */
+    private static void noteValidators(Task t, HttpURLConnection c) {
+        try {
+            if (t.etag == null) t.etag = "";
+            if (t.lastModified == null) t.lastModified = "";
+            String et = c.getHeaderField("ETag");
+            if (et != null && et.trim().length() > 0 && t.etag.length() == 0) t.etag = et.trim();
+            String lm = c.getHeaderField("Last-Modified");
+            if (lm != null && lm.trim().length() > 0 && t.lastModified.length() == 0) {
+                t.lastModified = lm.trim();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    /** 解析 Content-Range 总长度；未知返回 -1 */
+    private static long parseContentRangeTotal(HttpURLConnection c) {
+        try {
+            String cr = c.getHeaderField("Content-Range");
+            if (cr == null || cr.indexOf('/') < 0) return -1;
+            String tail = cr.substring(cr.lastIndexOf('/') + 1).trim();
+            if (tail.length() == 0 || "*".equals(tail)) return -1;
+            return Long.parseLong(tail);
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
+    /** 校验 206 响应的 Content-Range 起点与请求一致，防止把错位数据写进文件 */
+    private static void checkRangeStart(HttpURLConnection c, long expectedStart) throws IOException {
+        try {
+            String cr = c.getHeaderField("Content-Range");
+            if (cr == null) return;
+            String v = cr.trim();
+            if (v.toLowerCase(Locale.ROOT).startsWith("bytes ")) v = v.substring(6).trim();
+            int dash = v.indexOf('-');
+            if (dash <= 0) return;
+            long s = Long.parseLong(v.substring(0, dash).trim());
+            if (s != expectedStart) {
+                throw new IOException("服务器返回区间起点不符：请求 " + expectedStart + "，实际 " + s);
+            }
+        } catch (NumberFormatException ignored) {}
+    }
+
+    /** 统一成功出口：长度校验 → 发布 → 清理；任何校验不通过都抛异常，绝不标记成功、不写历史 */
+    private void finalizeTask(Task t, File tmp) throws IOException {
+        if (cancelled || paused) return;
+        if (tmp == null || !tmp.exists()) throw new IOException("临时文件不存在: " + t.name);
+        long len = tmp.length();
+        if (len <= 0) throw new IOException("临时文件为空: " + t.name);
+        if (t.size > 0 && len != t.size) {
+            throw new IOException("文件长度校验失败：期望 " + t.size + " 字节，实际 " + len + " 字节");
+        }
+        if (t.size <= 0) t.size = len;   // 长度未知：以实收字节为准
+        publishToDownloads(tmp, t.name, len);
+        deleteTaskTemp(t);
+        appendLog("校验通过并已发布: " + t.name + " (" + human(len)
+                + (t.etag == null || t.etag.length() == 0 ? "" : "，ETag " + t.etag) + ")");
+    }
+
+    /** 全部分块完成后按序合并到 name.merge，长度校验通过后再 rename 成最终临时文件 name.part */
+    private void mergeChunks(Task t) throws IOException {
+        File merged = mergeFile(t);
+        if (merged.exists() && !merged.delete()) throw new IOException("无法清理旧合并文件: " + merged.getName());
+        FileOutputStream out = null;
+        boolean ok = false;
+        try {
+            out = new FileOutputStream(merged);
+            byte[] buf = new byte[131072];
+            long total = 0;
+            for (int i = 0; i < t.chunks(); i++) {
+                if (isStopped(t)) throw new IOException("合并被中断");
+                long start = t.start(i);
+                long end = t.end(i);
+                long expect = end - start + 1;
+                File cf = chunkFile(t, i);
+                long actual = cf.exists() ? cf.length() : 0;
+                if (actual != expect) {
+                    throw new IOException("第 " + (i + 1) + " 块文件不完整：期望 " + expect + " 字节，实际 " + actual + " 字节");
+                }
+                long got = copyExact(cf, out, buf, expect);
+                if (got != expect) throw new IOException("第 " + (i + 1) + " 块合并字节数不符");
+                total += got;
+            }
+            out.flush();
+            try { out.getFD().sync(); } catch (Exception ignored) {}
+            out.close();
+            out = null;
+            if (t.size > 0 && total != t.size) {
+                throw new IOException("合并后长度校验失败：期望 " + t.size + "，实际 " + total);
+            }
+            if (t.size <= 0) t.size = total;
+            File tmp = partFile(t);
+            if (tmp.exists() && !tmp.delete()) throw new IOException("无法清理旧临时文件");
+            if (!merged.renameTo(tmp)) throw new IOException("合并文件重命名失败");
+            ok = true;
+        } finally {
+            if (out != null) {
+                try { out.close(); } catch (Exception ignored) {}
+            }
+            if (!ok && merged.exists()) {
+                try { merged.delete(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** 读取整个分块文件写入 out，返回字节数；超过预期长度视为异常 */
+    private static long copyExact(File src, OutputStream out, byte[] buf, long expect) throws IOException {
+        InputStream in = new FileInputStream(src);
+        try {
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                total += n;
+                if (total > expect) throw new IOException("分块文件比预期更大");
+            }
+            return total;
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 分块临时文件长度与 session 记录的 pos 对齐：没文件/偏短则回退 pos，偏长则截断 */
+    private void alignChunkFiles(Task t) throws IOException {
+        for (int i = 0; i < t.chunks(); i++) {
+            long start = t.start(i);
+            long end = t.end(i);
+            long chunkLen = end - start + 1;
+            File cf = chunkFile(t, i);
+            long actual = cf.exists() ? cf.length() : 0;
+            long want = t.pos[i] - start;
+            if (want < 0) want = 0;
+            if (want > chunkLen) want = chunkLen;
+            if (actual > want) {
+                RandomAccessFile raf = new RandomAccessFile(cf, "rw");
+                try { raf.setLength(want); } finally { raf.close(); }
+            } else if (actual < want) {
+                want = actual;
+            }
+            t.pos[i] = start + want;
+            if (t.pos[i] > end + 1) t.pos[i] = end + 1;
+        }
+    }
+
+    /** 兼容旧版本会话：旧格式只有一个 name.part、多块进度都写在这个文件里。
+     *  升级后首次运行时把旧文件里各块的有效区间拆到 part.N，避免丢进度。 */
+    private boolean migrateLegacyPart(Task t) {
+        File legacy = partFile(t);
+        if (legacy == null || !legacy.exists() || legacy.length() <= 0) return false;
+        if (t.chunks() <= 1) return false;
+        for (int i = 0; i < t.chunks(); i++) {
+            if (chunkFile(t, i).exists()) return false;   // 已经是新格式
+        }
+        RandomAccessFile src = null;
+        boolean ok = true;
+        try {
+            src = new RandomAccessFile(legacy, "r");
+            long srcLen = src.length();
+            for (int i = 0; i < t.chunks(); i++) {
+                long start = t.start(i);
+                long end = t.end(i);
+                long have = Math.min(t.pos[i], end + 1) - start;
+                if (have <= 0 || start >= srcLen) continue;
+                have = Math.min(have, srcLen - start);
+                File cf = chunkFile(t, i);
+                RandomAccessFile dst = new RandomAccessFile(cf, "rw");
+                try {
+                    byte[] buf = new byte[65536];
+                    src.seek(start);
+                    long done = 0;
+                    while (done < have) {
+                        int r = src.read(buf, 0, (int) Math.min(buf.length, have - done));
+                        if (r <= 0) break;
+                        dst.write(buf, 0, r);
+                        done += r;
+                    }
+                    dst.setLength(done);
+                } finally {
+                    try { dst.close(); } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception e) {
+            ok = false;
+            appendLog("旧版临时文件迁移失败（将重新下载该文件）: " + t.name + " - " + e.getMessage());
+        } finally {
+            if (src != null) {
+                try { src.close(); } catch (Exception ignored) {}
+            }
+        }
+        if (ok) {
+            if (!legacy.delete()) appendLog("旧版 .part 删除失败: " + t.name);
+        } else {
+            deleteChunkFiles(t);
+            for (int i = 0; i < t.pos.length; i++) t.pos[i] = t.start(i);
+        }
+        return ok;
+    }
+
+    /** 删除分块文件（part.N 与 merge） */
+    private void deleteChunkFiles(Task t) {
+        for (int i = 0; i < t.pos.length; i++) {
+            File f = chunkFile(t, i);
+            if (f.exists()) {
+                try { f.delete(); } catch (Exception ignored) {}
+            }
+        }
+        File m = mergeFile(t);
+        if (m.exists()) {
+            try { m.delete(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 删除某个任务的全部临时文件：name.part、name.part.N、name.merge */
+    private void deleteTaskTemp(Task t) {
+        if (t == null || t.name == null) return;
+        String base = t.name;
+        if (base.indexOf('/') >= 0 || base.indexOf('\\') >= 0 || base.contains("..")) return;
+        File[] files = tmpDir().listFiles();
+        if (files == null) return;
+        String partPrefix = base + ".part.";
+        for (File f : files) {
+            String n = f.getName();
+            boolean hit = n.equals(base + ".part") || n.equals(base + ".merge");
+            if (!hit && n.startsWith(partPrefix)) {
+                String suf = n.substring(partPrefix.length());
+                hit = suf.length() > 0;
+                for (int i = 0; i < suf.length() && hit; i++) {
+                    hit = Character.isDigit(suf.charAt(i));
+                }
+            }
+            if (hit) {
+                try { f.delete(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static long copyAndCount(File src, OutputStream out) throws IOException {
+        InputStream in = new FileInputStream(src);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return total;
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (!downloading) {
+            cancelled = true;
+            if (pool != null) pool.shutdownNow();
+        }
+        // 下载中退出界面：前台服务保活，任务继续
+    }
+}

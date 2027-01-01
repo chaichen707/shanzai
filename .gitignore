@@ -1,0 +1,25 @@
+# 构建产物与本地环境
+build/
+out/
+*.class
+*.dex
+*.apk
+*.apk.idsig
+*.log
+.last_version_code
+闪载-源码.zip
+GitHub多线程下载.apk.idsig
+
+# 签名与密钥（严禁入库）
+.shanzai_pass
+*.jks
+*.keystore
+*.p12
+local.properties
+
+# 编辑器/系统
+.idea/
+.gradle/
+*.iml
+.DS_Store
+Thumbs.db
