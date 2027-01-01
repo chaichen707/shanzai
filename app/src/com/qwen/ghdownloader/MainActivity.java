@@ -249,7 +249,7 @@ public class MainActivity extends Activity {
             COL_INPUT_STROKE = Color.parseColor("#E3E8F0");
             COL_LOG_BG = Color.parseColor("#F7F9FC");
             COL_LOG_TEXT = Color.parseColor("#607D8B");
-            COL_CHECK_TEXT = COL_CHECK_TEXT;
+            COL_CHECK_TEXT = Color.parseColor("#37474F");
             COL_HINT = Color.parseColor("#9AA7B5");
             COL_BTN2_BG = Color.parseColor("#E8F1FD");
             COL_BTN2_PRESSED = Color.parseColor("#CFE2F9");
