@@ -43,6 +43,8 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.CompoundButton;
+import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -99,6 +101,13 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private TextView statusText, logText;
     private ScrollView rootScroll;
+    // 抽屉（原生侧边栏）：根容器为 FrameLayout，主内容在下层，遮罩+左滑面板在上层
+    private FrameLayout rootFrame;
+    private View scrim;
+    private LinearLayout drawerPanel;
+    private TextView selectedCountText, progressPct;
+    private boolean drawerOpen = false;
+    private boolean logExpanded = false;
 
     private final List<Candidate> candidates = new ArrayList<>();
     private final List<CheckBox> checkBoxes = new ArrayList<>();
@@ -263,7 +272,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
-        setContentView(rootScroll);
+        setContentView(rootFrame);
         loadHistory();
         // 仅在首次创建时处理启动分享；Activity 重建时 getIntent() 仍是旧分享，不能重复触发
         if (savedInstanceState == null) handleShareIntent(getIntent());
@@ -798,6 +807,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (drawerOpen) { closeDrawer(); return; }   // 侧边栏打开时先关侧边栏
         if (downloading) {
             moveTaskToBack(true);
             toast("下载在后台继续，通知栏可看进度");
@@ -892,32 +902,51 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(16), dp(16), dp(28));
-        root.setBackgroundColor(Color.parseColor("#F2F4F8"));
+        // ---------- 主内容（下层） ----------
+        LinearLayout mainRoot = new LinearLayout(this);
+        mainRoot.setOrientation(LinearLayout.VERTICAL);
+        mainRoot.setPadding(dp(14), dp(12), dp(14), dp(24));
+        mainRoot.setBackgroundColor(Color.parseColor("#F2F4F8"));
 
+        // 紧凑头部：菜单按钮 + 标题
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         GradientDrawable hg = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR, new int[]{BLUE, DARK_BLUE});
-        hg.setCornerRadius(dp(22));
+        hg.setCornerRadius(dp(18));
         header.setBackground(hg);
-        header.setElevation(dp(4));
-        header.setPadding(dp(20), dp(18), dp(20), dp(18));
+        header.setElevation(dp(3));
+        header.setPadding(dp(10), dp(10), dp(16), dp(10));
+
+        TextView menuBtn = new TextView(this);
+        menuBtn.setText("≡");
+        menuBtn.setTextSize(22);
+        menuBtn.setTypeface(null, Typeface.BOLD);
+        menuBtn.setTextColor(Color.WHITE);
+        menuBtn.setGravity(Gravity.CENTER);
+        menuBtn.setBackground(roundRect(Color.parseColor("#33FFFFFF"), 12));
+        header.addView(menuBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
         title.setText("闪载");
-        title.setTextSize(26);
+        title.setTextSize(20);
         title.setTypeface(null, Typeface.BOLD);
         title.setTextColor(Color.WHITE);
-        header.addView(title);
+        titleCol.addView(title);
         TextView subtitle = new TextView(this);
-        subtitle.setText("GitHub 多线程极速下载 · 断点续传 · 后台下载");
-        subtitle.setTextSize(12);
+        subtitle.setText("粘贴链接 → 解析 → 下载 · 点 ≡ 打开设置与历史");
+        subtitle.setTextSize(11);
         subtitle.setTextColor(Color.parseColor("#D6E9FF"));
-        subtitle.setPadding(0, dp(4), 0, 0);
-        header.addView(subtitle);
-        root.addView(header);
+        subtitle.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(subtitle);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(10);
+        header.addView(titleCol, tlp);
+        mainRoot.addView(header);
 
         // ① 输入链接
         LinearLayout card1 = newCard("① 输入链接（支持多行批量）");
@@ -925,11 +954,11 @@ public class MainActivity extends Activity {
         urlInput.setHint("粘贴网页链接，如 https://github.com/用户/仓库/releases\n多个直链可每行一个");
         urlInput.setTextSize(13);
         urlInput.setSingleLine(false);
-        urlInput.setMaxLines(4);
+        urlInput.setMaxLines(3);
         urlInput.setTextColor(TEXT_MAIN);
         urlInput.setHintTextColor(Color.parseColor("#9AA7B5"));
         urlInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 12));
-        urlInput.setPadding(dp(12), dp(12), dp(12), dp(12));
+        urlInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         card1.addView(urlInput);
 
         LinearLayout row1 = new LinearLayout(this);
@@ -948,48 +977,18 @@ public class MainActivity extends Activity {
         plp.leftMargin = dp(8);
         row1.addView(pasteBtn, plp);
         card1.addView(row1);
-        root.addView(card1);
+        mainRoot.addView(card1);
 
-        // ② 选择文件与选项
+        // ② 选择文件：计数 + 全选 + 候选列表（单行省略）
         LinearLayout card2 = newCard("② 选择文件");
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.setGravity(Gravity.CENTER_VERTICAL);
-        TextView tv = new TextView(this);
-        tv.setText("线程");
-        tv.setTextSize(13);
-        tv.setTextColor(TEXT_MAIN);
-        row2.addView(tv);
-        threadSpinner = new Spinner(this);
-        threadSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"1", "2", "4", "8", "16", "32"}));
-        threadSpinner.setSelection(3);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.leftMargin = dp(4);
-        row2.addView(threadSpinner, slp);
-        TextView tv2 = new TextView(this);
-        tv2.setText("限速");
-        tv2.setTextSize(13);
-        tv2.setTextColor(TEXT_MAIN);
-        tv2.setPadding(dp(8), 0, 0, 0);
-        row2.addView(tv2);
-        limitSpinner = new Spinner(this);
-        limitSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"不限", "512KB/s", "1MB/s", "2MB/s", "5MB/s"}));
-        limitSpinner.setSelection(0);
-        row2.addView(limitSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        card2.addView(row2);
-
-        LinearLayout row2b = new LinearLayout(this);
-        row2b.setOrientation(LinearLayout.HORIZONTAL);
-        row2b.setGravity(Gravity.CENTER_VERTICAL);
-        wifiCheck = new CheckBox(this);
-        wifiCheck.setText("仅 WiFi 下载");
-        wifiCheck.setTextSize(12);
-        wifiCheck.setTextColor(Color.parseColor("#37474F"));
-        row2b.addView(wifiCheck);
+        LinearLayout selRow = new LinearLayout(this);
+        selRow.setOrientation(LinearLayout.HORIZONTAL);
+        selRow.setGravity(Gravity.CENTER_VERTICAL);
+        selectedCountText = new TextView(this);
+        selectedCountText.setText("0/0 已选");
+        selectedCountText.setTextSize(12);
+        selectedCountText.setTextColor(TEXT_SUB);
+        selRow.addView(selectedCountText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         selectAllBtn = plainButton("全选/全不选");
         selectAllBtn.setTextSize(12);
         selectAllBtn.setOnClickListener(new View.OnClickListener() {
@@ -997,44 +996,12 @@ public class MainActivity extends Activity {
                 boolean allChecked = true;
                 for (CheckBox c : checkBoxes) if (!c.isChecked()) { allChecked = false; break; }
                 for (CheckBox c : checkBoxes) c.setChecked(!allChecked);
+                updateSelectedCount();
             }
         });
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        alp.leftMargin = dp(8);
-        row2b.addView(selectAllBtn, alp);
-        card2.addView(row2b);
-
-        mirrorCheck = new CheckBox(this);
-        mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
-        mirrorCheck.setTextSize(12);
-        mirrorCheck.setTextColor(Color.parseColor("#37474F"));
-        card2.addView(mirrorCheck);
-        mirrorInput = new EditText(this);
-        mirrorInput.setText("https://ghfast.top/");
-        mirrorInput.setTextSize(12);
-        mirrorInput.setSingleLine(true);
-        mirrorInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 10));
-        mirrorInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        mirrorInput.setVisibility(View.GONE);
-        card2.addView(mirrorInput);
-        mirrorCheck.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
-                prefs().edit().putBoolean("mirror_on", mirrorCheck.isChecked()).apply();
-            }
-        });
-        // 恢复上次会话的镜像设置，并随输入实时保存（P2-1）
-        mirrorCheck.setChecked(prefs().getBoolean("mirror_on", false));
-        mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
-        String savedPrefix = prefs().getString("mirror_prefix", null);
-        if (savedPrefix != null && !savedPrefix.isEmpty()) mirrorInput.setText(savedPrefix);
-        mirrorInput.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence c, int a2, int b2, int c2) {}
-            @Override public void onTextChanged(CharSequence c, int a2, int b2, int c2) {}
-            @Override public void afterTextChanged(android.text.Editable e2) {
-                prefs().edit().putString("mirror_prefix", e2.toString()).apply();
-            }
-        });
+        selRow.addView(selectAllBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card2.addView(selRow);
 
         resultList = new LinearLayout(this);
         resultList.setOrientation(LinearLayout.VERTICAL);
@@ -1045,12 +1012,35 @@ public class MainActivity extends Activity {
         emptyHint.setTextSize(12);
         emptyHint.setTextColor(TEXT_SUB);
         resultList.addView(emptyHint);
-        root.addView(card2);
+        mainRoot.addView(card2);
 
-        // ③ 下载
+        // ③ 下载：大号百分比 + 进度条 + 状态 + 按钮层级 + 折叠日志
         LinearLayout card3 = newCard("③ 下载");
+        progressPct = new TextView(this);
+        progressPct.setText("0%");
+        progressPct.setTextSize(44);
+        progressPct.setTypeface(null, Typeface.BOLD);
+        progressPct.setTextColor(BLUE);
+        card3.addView(progressPct);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgressTintList(ColorStateList.valueOf(BLUE));
+        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#E3E8F0")));
+        progressBar.setPadding(0, dp(8), 0, 0);
+        card3.addView(progressBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        statusText = new TextView(this);
+        statusText.setText("就绪");
+        statusText.setTextSize(13);
+        statusText.setTextColor(DARK_BLUE);
+        statusText.setPadding(0, dp(6), 0, 0);
+        card3.addView(statusText);
+
         LinearLayout row3 = new LinearLayout(this);
         row3.setOrientation(LinearLayout.HORIZONTAL);
+        row3.setPadding(0, dp(8), 0, 0);
         downloadBtn = primaryButton("下载所选");
         downloadBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startDownload(); }
@@ -1085,68 +1075,168 @@ public class MainActivity extends Activity {
         rlp.topMargin = dp(6);
         card3.addView(retryFailedBtn, rlp);
 
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(1000);
-        progressBar.setProgressTintList(ColorStateList.valueOf(BLUE));
-        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#E3E8F0")));
-        progressBar.setPadding(0, dp(14), 0, 0);
-        card3.addView(progressBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        statusText = new TextView(this);
-        statusText.setText("就绪");
-        statusText.setTextSize(14);
-        statusText.setTypeface(null, Typeface.BOLD);
-        statusText.setTextColor(DARK_BLUE);
-        statusText.setPadding(0, dp(8), 0, 0);
-        card3.addView(statusText);
-
         logText = new TextView(this);
         logText.setTextSize(11);
         logText.setTextColor(Color.parseColor("#607D8B"));
         logText.setBackground(roundRect(Color.parseColor("#F7F9FC"), 10));
         logText.setPadding(dp(10), dp(8), dp(10), dp(8));
         logText.setTextIsSelectable(true);
+        logText.setMaxHeight(dp(96));
+        logText.setMovementMethod(new android.text.method.ScrollingMovementMethod());
+        logText.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (logExpanded) { logText.setMaxHeight(dp(96)); logExpanded = false; }
+                else { logText.setMaxHeight(dp(420)); logExpanded = true; }
+            }
+        });
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        llp.topMargin = dp(8);
+        llp.topMargin = dp(10);
         card3.addView(logText, llp);
+        TextView logHint = new TextView(this);
+        logHint.setText("运行日志（默认收起，点日志区展开/收起）");
+        logHint.setTextSize(10);
+        logHint.setTextColor(TEXT_SUB);
+        card3.addView(logHint);
+        mainRoot.addView(card3);
 
-        exportLogBtn = plainButton("导出日志（反馈问题用）");
-        exportLogBtn.setTextSize(12);
-        exportLogBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { exportLog(); }
+        rootScroll = new ScrollView(this);
+        rootScroll.setFillViewport(true);
+        rootScroll.setClipToPadding(false);
+        rootScroll.addView(mainRoot, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ---------- 抽屉层（遮罩 + 左滑面板） ----------
+        rootFrame = new FrameLayout(this);
+
+        scrim = new View(this);
+        scrim.setBackgroundColor(Color.parseColor("#59000000"));
+        scrim.setAlpha(0f);
+        scrim.setVisibility(View.GONE);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeDrawer(); }
         });
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        elp.topMargin = dp(6);
-        card3.addView(exportLogBtn, elp);
-        root.addView(card3);
+        rootFrame.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootFrame.addView(rootScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // ④ 下载历史
-        LinearLayout card4 = newCard("④ 下载历史");
-        historyList = new LinearLayout(this);
-        historyList.setOrientation(LinearLayout.VERTICAL);
-        card4.addView(historyList);
-        clearHistoryBtn = plainButton("清空历史");
-        clearHistoryBtn.setTextSize(12);
-        clearHistoryBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { clearHistory(); }
+        // 宽度：屏幕 80%，最大 320dp
+        int drawerW = Math.min(dp(320), (int) (getResources().getDisplayMetrics().widthPixels * 0.80f));
+        drawerPanel = new LinearLayout(this);
+        drawerPanel.setOrientation(LinearLayout.VERTICAL);
+        drawerPanel.setBackgroundColor(Color.WHITE);
+        drawerPanel.setElevation(dp(8));
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(drawerW, ViewGroup.LayoutParams.MATCH_PARENT);
+        drawerPanel.setLayoutParams(dlp);
+
+        ScrollView drawerScroll = new ScrollView(this);
+        drawerScroll.setFillViewport(true);
+        LinearLayout drawerRoot = new LinearLayout(this);
+        drawerRoot.setOrientation(LinearLayout.VERTICAL);
+        drawerRoot.setPadding(dp(12), dp(12), dp(12), dp(24));
+        drawerRoot.setBackgroundColor(Color.WHITE);
+
+        LinearLayout dHead = new LinearLayout(this);
+        dHead.setOrientation(LinearLayout.HORIZONTAL);
+        dHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView dTitle = new TextView(this);
+        dTitle.setText("设置与工具");
+        dTitle.setTextSize(17);
+        dTitle.setTypeface(null, Typeface.BOLD);
+        dTitle.setTextColor(TEXT_MAIN);
+        dHead.addView(dTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView dClose = new TextView(this);
+        dClose.setText("✕");
+        dClose.setTextSize(16);
+        dClose.setGravity(Gravity.CENTER);
+        dClose.setTextColor(TEXT_SUB);
+        dClose.setBackground(roundRect(Color.parseColor("#F0F3F7"), 12));
+        dClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeDrawer(); }
         });
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = dp(6);
-        card4.addView(clearHistoryBtn, hlp);
-        root.addView(card4);
+        dHead.addView(dClose, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        drawerRoot.addView(dHead);
 
-        // ⑤ 快捷入口
-        LinearLayout card5 = newCard("⑤ 快捷入口");
+        // 分组 1：下载参数
+        LinearLayout dCard1 = newCard("下载参数");
+        LinearLayout dRow1 = new LinearLayout(this);
+        dRow1.setOrientation(LinearLayout.HORIZONTAL);
+        dRow1.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tv = new TextView(this);
+        tv.setText("线程");
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT_MAIN);
+        dRow1.addView(tv);
+        threadSpinner = new Spinner(this);
+        threadSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"1", "2", "4", "8", "16", "32"}));
+        threadSpinner.setSelection(3);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(4);
+        dRow1.addView(threadSpinner, slp);
+        TextView tv2 = new TextView(this);
+        tv2.setText("限速");
+        tv2.setTextSize(13);
+        tv2.setTextColor(TEXT_MAIN);
+        tv2.setPadding(dp(8), 0, 0, 0);
+        dRow1.addView(tv2);
+        limitSpinner = new Spinner(this);
+        limitSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"不限", "512KB/s", "1MB/s", "2MB/s", "5MB/s"}));
+        limitSpinner.setSelection(0);
+        dRow1.addView(limitSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dCard1.addView(dRow1);
+
+        wifiCheck = new CheckBox(this);
+        wifiCheck.setText("仅 WiFi 下载");
+        wifiCheck.setTextSize(12);
+        wifiCheck.setTextColor(Color.parseColor("#37474F"));
+        dCard1.addView(wifiCheck);
+
+        mirrorCheck = new CheckBox(this);
+        mirrorCheck.setText("镜像加速（GitHub 直连慢时勾选，前缀可改）");
+        mirrorCheck.setTextSize(12);
+        mirrorCheck.setTextColor(Color.parseColor("#37474F"));
+        dCard1.addView(mirrorCheck);
+        mirrorInput = new EditText(this);
+        mirrorInput.setText("https://ghfast.top/");
+        mirrorInput.setTextSize(12);
+        mirrorInput.setSingleLine(true);
+        mirrorInput.setBackground(roundRectStroke(Color.parseColor("#F5F7FA"), Color.parseColor("#E3E8F0"), 10));
+        mirrorInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mirrorInput.setVisibility(View.GONE);
+        dCard1.addView(mirrorInput);
+        mirrorCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
+                prefs().edit().putBoolean("mirror_on", mirrorCheck.isChecked()).apply();
+            }
+        });
+        // 恢复上次会话的镜像设置，并随输入实时保存（P2-1）
+        mirrorCheck.setChecked(prefs().getBoolean("mirror_on", false));
+        mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
+        String savedPrefix = prefs().getString("mirror_prefix", null);
+        if (savedPrefix != null && !savedPrefix.isEmpty()) mirrorInput.setText(savedPrefix);
+        mirrorInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a2, int b2, int c2) {}
+            @Override public void onTextChanged(CharSequence c, int a2, int b2, int c2) {}
+            @Override public void afterTextChanged(android.text.Editable e2) {
+                prefs().edit().putString("mirror_prefix", e2.toString()).apply();
+            }
+        });
+        drawerRoot.addView(dCard1);
+
+        // 分组 2：快捷入口
+        LinearLayout dCard2 = newCard("快捷入口");
         Button shortcutBtn = plainButton("创建桌面快捷方式");
         shortcutBtn.setTextSize(12);
         shortcutBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { createShortcut(); }
         });
-        card5.addView(shortcutBtn, new LinearLayout.LayoutParams(
+        dCard2.addView(shortcutBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         floatBallCheck = new CheckBox(this);
@@ -1157,7 +1247,7 @@ public class MainActivity extends Activity {
         floatBallCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleFloatBall(floatBallCheck.isChecked()); }
         });
-        card5.addView(floatBallCheck);
+        dCard2.addView(floatBallCheck);
 
         notifyEntryCheck = new CheckBox(this);
         notifyEntryCheck.setText("通知栏常驻入口（下拉通知点一下进入闪载）");
@@ -1167,7 +1257,34 @@ public class MainActivity extends Activity {
         notifyEntryCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleNotifyEntry(notifyEntryCheck.isChecked()); }
         });
-        card5.addView(notifyEntryCheck);
+        dCard2.addView(notifyEntryCheck);
+        drawerRoot.addView(dCard2);
+
+        // 分组 3：下载历史（抽屉内可滚动）
+        LinearLayout dCard3 = newCard("下载历史");
+        historyList = new LinearLayout(this);
+        historyList.setOrientation(LinearLayout.VERTICAL);
+        dCard3.addView(historyList);
+        clearHistoryBtn = plainButton("清空历史");
+        clearHistoryBtn.setTextSize(12);
+        clearHistoryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { clearHistory(); }
+        });
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(6);
+        dCard3.addView(clearHistoryBtn, hlp);
+        drawerRoot.addView(dCard3);
+
+        // 分组 4：工具与关于
+        LinearLayout dCard4 = newCard("工具与关于");
+        exportLogBtn = plainButton("导出日志（反馈问题用）");
+        exportLogBtn.setTextSize(12);
+        exportLogBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { exportLog(); }
+        });
+        dCard4.addView(exportLogBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         autoUpdateCheck = new CheckBox(this);
         autoUpdateCheck.setText("每次启动自动检查并下载新版本（GitHub 仓库最新 Release 的 APK）");
@@ -1178,34 +1295,76 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 prefs().edit().putBoolean("auto_update", autoUpdateCheck.isChecked()).apply();
                 if (autoUpdateCheck.isChecked()) {
-                    prefs().edit().remove("update_bad_asset").apply();   // 重新开启时给一次重试机会
+                    prefs().edit().remove("update_bad_asset").apply();
                 }
                 appendLog("自动更新已" + (autoUpdateCheck.isChecked() ? "开启" : "关闭"));
             }
         });
-        card5.addView(autoUpdateCheck);
+        dCard4.addView(autoUpdateCheck);
 
         Button checkUpdateBtn = plainButton("立即检查更新");
         checkUpdateBtn.setTextSize(12);
         checkUpdateBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { checkUpdateNow(true); }
         });
-        card5.addView(checkUpdateBtn, new LinearLayout.LayoutParams(
+        dCard4.addView(checkUpdateBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        TextView ver = new TextView(this);
+        ver.setText("当前版本 " + currentVersionName() + " (versionCode " + currentVersionCode() + ")");
+        ver.setTextSize(11);
+        ver.setTextColor(TEXT_SUB);
+        ver.setPadding(0, dp(8), 0, 0);
+        dCard4.addView(ver);
+
         TextView shareHint = new TextView(this);
-        shareHint.setText("分享菜单入口：在浏览器或其他 App 中选中链接 →「分享」→ 选择「闪载」，即可带链接直接进入。");
-        shareHint.setTextSize(12);
+        shareHint.setText("分享入口：在浏览器中选中链接 →「分享」→ 选择「闪载」，即可带链接直接进入。");
+        shareHint.setTextSize(11);
         shareHint.setTextColor(TEXT_SUB);
         shareHint.setPadding(0, dp(6), 0, 0);
-        card5.addView(shareHint);
-        root.addView(card5);
+        dCard4.addView(shareHint);
+        drawerRoot.addView(dCard4);
 
-        rootScroll = new ScrollView(this);
-        rootScroll.setFillViewport(true);
-        rootScroll.setClipToPadding(false);
-        rootScroll.addView(root, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        drawerScroll.addView(drawerRoot);
+        drawerPanel.addView(drawerScroll);
+        rootFrame.addView(drawerPanel, dlp);
+        drawerPanel.setTranslationX(-drawerW);   // 初始藏在屏幕左侧外
+        drawerOpen = false;
+        logExpanded = false;
+
+        menuBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openDrawer(); }
+        }
+        );
+    }
+
+    // ---------------- 侧边栏（原生抽屉） ----------------
+
+    private void openDrawer() {
+        drawerOpen = true;
+        scrim.setVisibility(View.VISIBLE);
+        scrim.animate().alpha(1f).setDuration(200).start();
+        drawerPanel.animate().translationX(0f).setDuration(240)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                .start();
+    }
+
+    private void closeDrawer() {
+        if (!drawerOpen) return;
+        drawerOpen = false;
+        scrim.animate().alpha(0f).setDuration(180).withEndAction(new Runnable() {
+            @Override public void run() { if (!drawerOpen) scrim.setVisibility(View.GONE); }
+        }).start();
+        drawerPanel.animate().translationX(-drawerPanel.getWidth()).setDuration(200)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                .start();
+    }
+
+    private void updateSelectedCount() {
+        if (selectedCountText == null) return;
+        int sel = 0;
+        for (CheckBox c : checkBoxes) if (c.isChecked()) sel++;
+        selectedCountText.setText(sel + "/" + checkBoxes.size() + " 已选");
     }
 
     // ---------------- 快捷入口 ----------------
@@ -1751,6 +1910,7 @@ public class MainActivity extends Activity {
                     @Override public void onClick(View v) {
                         urlInput.setText(url);
                         autoFilledInput = null;
+                        closeDrawer();
                         rootScroll.smoothScrollTo(0, 0);
                         toast("链接已填入，点「解析链接」或直接下载");
                     }
@@ -2198,12 +2358,19 @@ public class MainActivity extends Activity {
             String size = c.size > 0 ? "  (" + human(c.size) + ")" : "";
             cb.setText(c.name + size);
             cb.setTextSize(13);
+            cb.setTextColor(TEXT_MAIN);
+            cb.setSingleLine(true);
+            cb.setEllipsize(android.text.TextUtils.TruncateAt.END);
             cb.setChecked(true);
             cb.setPadding(0, dp(4), 0, dp(4));
             cb.setTag(Long.valueOf(c.id));
+            cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) { updateSelectedCount(); }
+            });
             resultList.addView(cb);
             checkBoxes.add(cb);
         }
+        updateSelectedCount();
     }
 
     private static String human(long b) {
@@ -2404,6 +2571,7 @@ public class MainActivity extends Activity {
         }
         doneBytes.set(done);
         progressBar.setProgress(totalBytes > 0 ? (int) Math.min(1000, done * 1000 / totalBytes) : 0);
+        progressPct.setText(totalBytes > 0 ? String.format(Locale.ROOT, "%.0f%%", done * 100.0 / totalBytes) : "0%");
         startDlService();
         ui.post(new Runnable() {
             @Override public void run() { refreshControls(); }
@@ -2428,6 +2596,7 @@ public class MainActivity extends Activity {
                     eta = "  剩余约" + fmtDuration((long) ((totalBytes - d) / speed));
                 }
                 String s = currentFile + "  " + pct + "  " + human((long) speed) + "/s" + eta;
+                progressPct.setText(totalBytes > 0 ? pct : "—");
                 statusText.setText(s);
                 if (totalBytes > 0) {
                     progressBar.setProgress((int) Math.min(1000, d * 1000 / totalBytes));
@@ -2520,6 +2689,7 @@ public class MainActivity extends Activity {
                                 msg += "，平均 " + human(bytes * 1000 / elapsed) + "/s";
                             }
                             if (ffail == 0 && totalBytes > 0) progressBar.setProgress(1000);
+                            if (ffail == 0) progressPct.setText("100%");
                             if (ffail == 0) {
                                 DownloadService.update(MainActivity.this, "下载完成：" + fok + " 个文件", 0, 0, false);
                             }
