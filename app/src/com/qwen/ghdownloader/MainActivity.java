@@ -412,6 +412,7 @@ public class MainActivity extends Activity {
         volatile int generation;
         volatile boolean aborted;
         volatile boolean releaseRetryDone;
+        volatile boolean isUpdateAsset;     // P2-6：自动更新包标志，校验不依赖文件名匹配
         volatile int connFailCount;         // 连续失败计数：到 3 提示开镜像（Issue #18），不持久化
         synchronized void clearValidators() {
             finalUrl = ""; etag = ""; lastModified = "";
@@ -531,7 +532,7 @@ public class MainActivity extends Activity {
     private static final String DEEPSEEK_SHARE_API =
             "https://chat.deepseek.com/api/v0/share/content?share_id=";
     private static final Pattern SHARE_LINK_PATTERN =
-            Pattern.compile("https?://[\\w\\-./?%&=+#:@~,;!()'\\[\\]]+");
+            Pattern.compile("https?://[\\w\\-./?%&=+#:@~,;!()'\\[\\]\\p{IsHan}]+");   // P3-6：支持中文 URL
     private static final Pattern DEEPSEEK_SHARE_PATTERN =
             Pattern.compile("chat\\.deepseek\\.com/share/([A-Za-z0-9_-]+)");
 
@@ -2756,7 +2757,8 @@ public class MainActivity extends Activity {
                     .append(sessionMirrorPrefix).append('\t').append(sessionLimit).append('\n');
             for (Task t : tasks) {
                 synchronized (t) {
-                    sb.append(t.url).append('\t').append(t.name).append('\t').append(t.size).append('\t')
+                    sb.append(sanitizeSessionField(t.url)).append('\t')
+                            .append(sanitizeSessionField(t.name)).append('\t').append(t.size).append('\t')
                             .append(t.status).append('\t').append(t.rangeOk ? 1 : 0).append('\t');
                     for (int i = 0; i < t.pos.length; i++) {
                         if (i > 0) sb.append(',');
@@ -2799,21 +2801,25 @@ public class MainActivity extends Activity {
             String line;
             while ((line = r.readLine()) != null) {
                 if (line.isEmpty()) continue;
-                String[] p = line.split("\t");
-                if (p.length < 6) continue;
-                Task t = new Task();
-                t.url = p[0];
-                t.name = sanitizeName(p[1]);
-                t.size = Long.parseLong(p[2]);
-                t.status = Integer.parseInt(p[3]);
-                t.rangeOk = "1".equals(p[4]);
-                String[] ps = p[5].split(",");
-                t.pos = new long[ps.length];
-                for (int i = 0; i < ps.length; i++) t.pos[i] = Long.parseLong(ps[i]);
-                if (p.length > 6) t.etag = p[6];
-                if (p.length > 7) t.lastModified = p[7];
-                if (p.length > 8) t.finalUrl = p[8];
-                tasks.add(t);
+                try {
+                    String[] p = line.split("\t");
+                    if (p.length < 6) continue;
+                    Task t = new Task();
+                    t.url = p[0];
+                    t.name = sanitizeName(p[1]);
+                    t.size = Long.parseLong(p[2]);
+                    t.status = Integer.parseInt(p[3]);
+                    t.rangeOk = "1".equals(p[4]);
+                    String[] ps = p[5].split(",");
+                    t.pos = new long[ps.length];
+                    for (int i = 0; i < ps.length; i++) t.pos[i] = Long.parseLong(ps[i]);
+                    if (p.length > 6) t.etag = p[6];
+                    if (p.length > 7) t.lastModified = p[7];
+                    if (p.length > 8) t.finalUrl = p[8];
+                    tasks.add(t);
+                } catch (Exception ignored) {
+                    // P2-5：单行损坏跳过，不清空全部任务与断点进度
+                }
             }
             r.close();
             return !tasks.isEmpty();
@@ -2894,17 +2900,20 @@ public class MainActivity extends Activity {
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("HTTP " + code);
             InputStream in = c.getInputStream();
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            long total = 0;
-            while ((n = in.read(buf)) > 0) {
-                bos.write(buf, 0, n);
-                total += n;
-                if (total > 4 * 1024 * 1024) break;
+            try {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                    if (total > 4 * 1024 * 1024) break;
+                }
+                return bos.toString("UTF-8");
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}   // P3-10：异常路径关流
             }
-            in.close();
-            return bos.toString("UTF-8");
         } finally {
             c.disconnect();
         }
@@ -2931,7 +2940,8 @@ public class MainActivity extends Activity {
     private static String sanitizeName(String raw) {
         if (raw == null || raw.isEmpty()) return "download.bin";
         String s = raw;
-        try { s = URLDecoder.decode(s, "UTF-8"); } catch (Exception ignored) {}
+        // P3-5：URLDecoder 会把字面 '+' 解成空格，先转义为 %2B 保住文件名里的加号
+        try { s = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8"); } catch (Exception ignored) {}
         s = s.replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001F]", "_");
         while (s.startsWith(".")) s = s.substring(1);
         while (s.endsWith(".") || s.endsWith(" ")) {
@@ -2949,6 +2959,18 @@ public class MainActivity extends Activity {
             }
         }
         return s;
+    }
+
+    /** P2-5：session 持久化字段过滤 \t\r\n，防止多行输入污染断点文件 */
+    private static String sanitizeSessionField(String s) {
+        if (s == null) return "";
+        return s.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ');
+    }
+
+    /** P3-5：URL 路径段解码，先保住字面 '+'（URLDecoder 会把它解成空格） */
+    private static String decodePathSegment(String s) {
+        if (s == null) return "";
+        try { return URLDecoder.decode(s.replace("+", "%2B"), "UTF-8"); } catch (Exception e) { return s; }
     }
 
     private static String nameFromUrl(String url) {
@@ -3280,8 +3302,10 @@ public class MainActivity extends Activity {
         }
         if (selected.isEmpty()) {
             String input = urlInput.getText().toString().trim();
-            if (input.startsWith("http")) {
-                selected.add(new Candidate(input, nameFromUrl(input), -1));
+            // P2-5：多行输入只取第一行合法 URL，避免换行符写入 session 破坏断点
+            String first = input.split("\\R", 2)[0].trim();
+            if (first.startsWith("http")) {
+                selected.add(new Candidate(first, nameFromUrl(first), -1));
             } else {
                 toast("请先解析并勾选要下载的文件"); return;
             }
@@ -3316,6 +3340,7 @@ public class MainActivity extends Activity {
             t.status = 0;
             t.rangeOk = false;
             t.pos = new long[]{0};
+            t.isUpdateAsset = pendingUpdateInstall;   // P2-6：自动更新包标记
             tasks.add(t);
         }
         appendLog("开始下载 " + tasks.size() + " 个文件，线程 " + sessionThreads
@@ -3353,7 +3378,10 @@ public class MainActivity extends Activity {
             toast("已勾选仅 WiFi，当前不是 WiFi 网络"); return;
         }
         for (Task t : tasks) {
-            if (t.status == 2) { t.status = 0; t.resetPos(); }
+            if (t.status == 2) {
+                t.status = 0;
+                if (!t.rangeOk) t.resetPos();   // P2-4：支持 Range 的保留分块进度，交给 alignChunkFiles 校验
+            }
             if (!t.rangeOk && t.status == 0) t.pos[0] = 0; // 不支持 Range 的只能重下
         }
         appendLog("继续下载");
@@ -3364,7 +3392,10 @@ public class MainActivity extends Activity {
     private void retryFailed() {
         if (downloading) return;
         for (Task t : tasks) {
-            if (t.status == 2) { t.status = 0; t.resetPos(); }
+            if (t.status == 2) {
+                t.status = 0;
+                if (!t.rangeOk) t.resetPos();   // P2-4：支持 Range 的保留分块进度
+            }
         }
         saveSession();
         runSession();
@@ -3498,7 +3529,7 @@ public class MainActivity extends Activity {
                             fail++;
                             saveSession();
                             appendLog("✘ " + t.name + " 校验未通过，已放弃该版本：" + e.getMessage());
-                            if (pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
+                            if (t.isUpdateAsset) {
                                 String badKey = (pendingUpdateTag == null ? "" : pendingUpdateTag)
                                         + "|" + pendingUpdateAssetName;
                                 prefs().edit().putString("update_bad_asset", badKey).apply();
@@ -3638,9 +3669,9 @@ public class MainActivity extends Activity {
         try {
             String u = url.trim().split("[?#]")[0];
             Matcher m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/download/([^/]+)/?$").matcher(u);
-            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, URLDecoder.decode(m.group(3), "UTF-8"));
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, decodePathSegment(m.group(3)));
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)/?$").matcher(u);
-            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), URLDecoder.decode(m.group(3), "UTF-8"), URLDecoder.decode(m.group(4), "UTF-8"));
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), decodePathSegment(m.group(3)), decodePathSegment(m.group(4)));
         } catch (Exception ignored) {}
         return null;
     }
@@ -3682,17 +3713,20 @@ public class MainActivity extends Activity {
             try {
                 if (code != 200) throw new IOException("HTTP " + code);
                 InputStream in = c.getInputStream();
-                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
-                int n;
-                long total = 0;
-                while ((n = in.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                    total += n;
-                    if (total > 2 * 1024 * 1024) break; // 限制 2MB，防止异常页面占内存
+                try {
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[16384];
+                    int n;
+                    long total = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        total += n;
+                        if (total > 2 * 1024 * 1024) break; // 限制 2MB，防止异常页面占内存
+                    }
+                    return bos.toString("UTF-8");
+                } finally {
+                    try { in.close(); } catch (Exception ignored) {}   // P3-10：异常路径关流
                 }
-                in.close();
-                return bos.toString("UTF-8");
             } finally {
                 c.disconnect();
             }
@@ -4008,10 +4042,12 @@ public class MainActivity extends Activity {
             }
             List<Future<?>> futures = new ArrayList<>();
             final CountDownLatch chunkDone = new CountDownLatch(todo.size());
+            final AtomicInteger chunkStarted = new AtomicInteger(0);   // P2-2：跟踪已启动块数，避免 cancel 后 latch 白等
             final String fMirror = mirrorUrl, fDirect = directUrl;
             for (final int idx : todo) {
                 futures.add(pool.submit(new Runnable() {
                     @Override public void run() {
+                        chunkStarted.incrementAndGet();
                         try {
                             downloadRange(t, idx, fMirror, fDirect, chunkFile(t, idx));
                         } catch (Exception e) {
@@ -4053,6 +4089,9 @@ public class MainActivity extends Activity {
                     for (Future<?> f : futures) {
                         if (!f.isDone()) f.cancel(true);
                     }
+                    // P2-2：未启动的块被 cancel 后不执行 run()，手动补齐 countDown，避免固定等满 35 秒
+                    int notStarted = futures.size() - chunkStarted.get();
+                    for (int i = 0; i < notStarted; i++) chunkDone.countDown();
                     awaitChunksQuietly(chunkDone, t);
                 }
             }
@@ -4123,6 +4162,11 @@ public class MainActivity extends Activity {
                     if (total > 0) expected = total;
                 } else {
                     long len = contentLength(conn);
+                    if (len == 0) {
+                        // P3-4：明确 0 字节文件视为成功，避免「未读到任何数据」误判失败
+                        if (t.size <= 0) t.size = 0;
+                        return;
+                    }
                     if (len > 0) expected = len;
                 }
                 if (expected > 0) {
@@ -4446,7 +4490,7 @@ public class MainActivity extends Activity {
     /** 从 tag / 资产文件名中取 vcNN 的版本码，取不到返回 -1 */
     private static int parseVc(String s) {
         if (s == null) return -1;
-        Matcher m = Pattern.compile("(?i)vc(\\d+)").matcher(s);
+        Matcher m = Pattern.compile("(?i)\\bvc(\\d+)").matcher(s);   // P3-3：加词边界，避免 xavc99 之类误判
         int best = -1;
         while (m.find()) {
             try {
@@ -5076,9 +5120,9 @@ public class MainActivity extends Activity {
             Matcher m = Pattern.compile("^https?://api\\.github\\.com/repos/([^/]+)/([^/]+)(?:/releases(?:/tags/([^/?#]+))?)?/?$").matcher(u);
             if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/download/([^/]+)").matcher(u);
-            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, URLDecoder.decode(m.group(3), "UTF-8"));
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, decodePathSegment(m.group(3)));
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)").matcher(u);
-            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), URLDecoder.decode(m.group(4), "UTF-8"));
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), decodePathSegment(m.group(4)));
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases(?:/tag/([^/?#]+))?/?$").matcher(u);
             if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)(?:\\.git)?/?$").matcher(u);
@@ -5123,7 +5167,8 @@ public class MainActivity extends Activity {
     /** 调度：manual=true 立即跑全部启用订阅；否则按 10 分钟节流。每订阅独立任务，同订阅互斥 */
     private void runSubscriptionChecks(final boolean manual) {
         if (subPool == null) subPool = Executors.newFixedThreadPool(2);
-        long now = System.currentTimeMillis();
+        // P3-7：用单调时钟节流，避免系统时间回拨/前拨影响 10 分钟判定
+        long now = android.os.SystemClock.elapsedRealtime();
         if (!manual && now - lastSubCheckTime < 10 * 60 * 1000L) return;
         lastSubCheckTime = now;
         for (final Subscription s : new ArrayList<>(subscriptions)) {
@@ -5174,10 +5219,17 @@ public class MainActivity extends Activity {
                     + "，资产=" + newName + (note.length() > 0 ? "（" + note + "）" : ""));
 
             boolean hasBaseline = s.assetName != null && !s.assetName.isEmpty();
-            boolean changed = !hasBaseline
-                    || subDiffers(newTag, s.tag) || subDiffers(newName, s.assetName) || subDiffers(newUrl, s.assetUrl)
-                    || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
-                    || (newLen > 0 && s.length > 0 && newLen != s.length);
+            // P2-9：URL 不参与变更判定（直链 finalUrl 常带 CDN 轮转签名，每次不同会导致误判重复下载）
+            boolean changed;
+            if (rl != null) {
+                changed = !hasBaseline
+                        || subDiffers(newTag, s.tag) || subDiffers(newName, s.assetName)
+                        || (newLen > 0 && s.length > 0 && newLen != s.length);
+            } else {
+                changed = !hasBaseline
+                        || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
+                        || (newLen > 0 && s.length > 0 && newLen != s.length);
+            }
             if (!changed) {
                 clearSubPending(s);
                 setSubState(s, "已是最新", "");
@@ -5282,6 +5334,10 @@ public class MainActivity extends Activity {
 
             String sha = sha256File(tmp);
             long len = tmp.length();
+            // P1-2：下载长度校验，弱网截断文件不得被当作「新版本」发布或固化基线
+            if (useLen > 0 && len != useLen) {
+                throw new IOException("订阅下载长度校验失败：期望 " + useLen + " 字节，实际 " + len + " 字节");
+            }
             // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知，但仍提交基线
             if (len > 0 && len == s.length && !s.sha256.isEmpty() && s.sha256.equalsIgnoreCase(sha)) {
                 commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
@@ -5408,11 +5464,51 @@ public class MainActivity extends Activity {
             toast("安装包文件不存在，请重新检查订阅");
             return;
         }
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            showInstallPermissionDialog();
-            return;
+        // P2-8：安装前解析校验 + 用户确认，避免在「闪载已下载」信任上下文里静默安装任意 APK
+        File probe = new File(getCacheDir(), "sub_install_" + System.currentTimeMillis() + ".apk");
+        try {
+            if (installFile != null) {
+                copyFileTo(installFile, probe);
+            } else {
+                InputStream in = getContentResolver().openInputStream(installUri);
+                if (in == null) throw new IOException("无法读取安装包");
+                OutputStream out = new FileOutputStream(probe);
+                byte[] buf = new byte[65536];
+                int n;
+                try {
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                } finally {
+                    try { out.close(); } catch (Exception ignored) {}
+                    try { in.close(); } catch (Exception ignored) {}
+                }
+            }
+            final PackageInfo pi = getPackageManager().getPackageArchiveInfo(probe.getAbsolutePath(), 0);
+            if (pi == null || pi.packageName == null || pi.packageName.isEmpty()) {
+                toast("安装包无效（无法解析包名），已取消安装");
+                return;
+            }
+            final String pkgName = pi.packageName;
+            final String verName = pi.versionName == null ? "?" : pi.versionName;
+            new AlertDialog.Builder(this)
+                    .setTitle("确认安装订阅应用")
+                    .setMessage("来源订阅：「" + s.name + "」\n包名：" + pkgName + "\n版本：" + verName
+                            + "\n\n请确认这是你信任的安装包。")
+                    .setPositiveButton("安装", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) {
+                            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                                showInstallPermissionDialog();
+                                return;
+                            }
+                            launchInstaller();
+                        }
+                    })
+                    .setNegativeButton("取消", null).show();
+        } catch (Exception e) {
+            toast("安装包校验失败：" + e.getMessage());
+        } finally {
+            if (probe.exists()) probe.delete();
         }
-        launchInstaller();
     }
 
     // ---------------- 订阅 UI ----------------
@@ -5751,7 +5847,7 @@ public class MainActivity extends Activity {
             throw new IOException("文件长度校验失败：期望 " + t.size + " 字节，实际 " + len + " 字节");
         }
         if (t.size <= 0) t.size = len;   // 长度未知：以实收字节为准
-        if (pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
+        if (t.isUpdateAsset) {   // P2-6：更新任务无条件校验，不依赖文件名是否被净化
             // 1) 包自身校验：包名、包内 versionCode、签名证书指纹（HTML 回退无摘要时这是唯一完整性保障）
             int pkgVc = verifyUpdateApk(tmp);
             appendLog("自动更新：安装包校验通过（包名一致、包内 vc" + pkgVc + "、签名指纹匹配）");
@@ -5769,6 +5865,7 @@ public class MainActivity extends Activity {
         }
         publishToDownloads(tmp, t.name, len);
         deleteTaskTemp(t);
+        t.status = 1;   // P2-3：发布完成即标记，避免暂停打断导致「已完成任务复活→合并失败→整文件重下」
         appendLog("校验通过并已发布: " + t.name + " (" + human(len)
                 + (t.etag == null || t.etag.length() == 0 ? "" : "，ETag " + t.etag) + ")");
     }
@@ -5788,6 +5885,7 @@ public class MainActivity extends Activity {
                 long start = t.start(i);
                 long end = t.end(i);
                 long expect = end - start + 1;
+                if (expect <= 0) continue;   // P2-1：文件小于线程数时空分块跳过，避免 copyExact 对不存在文件抛异常
                 File cf = chunkFile(t, i);
                 long actual = cf.exists() ? cf.length() : 0;
                 if (actual != expect) {
@@ -5976,6 +6074,8 @@ public class MainActivity extends Activity {
             cancelled = true;
             if (pool != null) pool.shutdownNow();
         }
+        // P3-1：订阅线程池随 Activity 销毁关闭，避免重建泄漏核心线程
+        if (subPool != null) { subPool.shutdownNow(); subPool = null; }
         // 下载中退出界面：前台服务保活，任务继续
     }
 }

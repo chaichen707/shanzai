@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：3.3（versionCode 34）
+- 当前版本：3.4（versionCode 35）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -25,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-3.3-vc34.apk](release/Shanzai-3.3-vc34.apk)（271,335 字节，SHA-256 见 Release 说明）。
+最新安装包：[release/Shanzai-3.4-vc35.apk](release/Shanzai-3.4-vc35.apk)（275,431 字节，SHA-256 见 Release 说明）。
 
-- 同为 GitHub Release [v3.3-vc34](../../releases/tag/v3.3-vc34) 的附件，可直接下载
+- 同为 GitHub Release [v3.4-vc35](../../releases/tag/v3.4-vc35) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -57,10 +57,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（3.3 / versionCode 34）
+├── app/                            当前源码（3.4 / versionCode 35）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（3.3 / vc34）
+├── release/                        正式安装包（3.4 / vc35）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── verify/                         模拟器验证截图
 ├── docs/
@@ -90,6 +90,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 3.4 | 35 | 并行会话 Rem 报告整合修复：订阅完整性校验、空分块、35 秒卡顿、发布期暂停复活、断点保留、多行输入、更新包/订阅 APK 安全校验、CDN 轮转误判、线程泄漏、正则边界、0 字节、+ 解码、中文 URL、节流时钟、WakeLock 超时、流关闭等 19 项 |
 | 3.3 | 34 | 深度审查修复：订阅新版基线原子提交、自动更新输入框自阻塞、CDN 过期缓存恢复、Android 9- 订阅安装、订阅配置原子写、日志/临时文件限幅与清理、多线程可见性加固、续传 If-Range 补全、进度回退扣减等 19 项 |
 | 3.2 | 33 | 严格按参考图重构：三页底部导航、搜索框、速度曲线、任务队列环形进度、FAB、头像 |
 | 3.1 | 32 | UI 按参考设计改版：深色科技风、渐变进度条/百分比、圆形控制钮、分块进度卡、订阅宣传卡、新应用图标 |

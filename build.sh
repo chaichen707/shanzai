@@ -37,7 +37,8 @@ VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManife
 [ -n "$VERSION_CODE" ] || { echo "错误：AndroidManifest.xml 中未找到 versionCode" >&2; exit 1; }
 LAST_FILE="$DIR/.last_version_code"
 if [ -f "$LAST_FILE" ]; then
-  LAST_CODE=$(cat "$LAST_FILE" 2>/dev/null || echo 0)
+  LAST_CODE=$(cat "$LAST_FILE" 2>/dev/null | tr -dc '0-9')
+  [ -n "$LAST_CODE" ] || LAST_CODE=0   # P3-11：损坏时按 0 处理，避免 -le 报错误导
   if [ "$VERSION_CODE" -le "$LAST_CODE" ]; then
     echo "错误：versionCode 必须递增（上次构建 $LAST_CODE，当前 $VERSION_CODE）。请先改大 app/AndroidManifest.xml 的 android:versionCode。" >&2
     exit 1

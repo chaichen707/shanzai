@@ -28,7 +28,7 @@ public class DownloadService extends Service {
                 wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "shanzai:download");
                 wakeLock.setReferenceCounted(false);
             }
-            wakeLock.acquire();
+            wakeLock.acquire(4 * 60 * 60 * 1000L);   // P3-8：带超时，进程被强杀时锁不永久残留
         } catch (Exception ignored) {}
         return START_NOT_STICKY;
     }
