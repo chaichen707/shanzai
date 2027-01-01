@@ -258,8 +258,14 @@ public class MainActivity extends Activity {
     private static final long[] LIMITS = {0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024};
 
     // ---------------- 自动镜像测速 / 自适应线程 ----------------
-    /** 自动镜像前缀池：国内常用 gh-proxy 前缀，逐个测速选最快 */
+    /** 自动镜像前缀池：国内可用 gh-proxy 前缀，逐个测速选最快（按实测速度从快到慢排列） */
     private static final String[] AUTO_MIRROR_PREFIXES = {
+            "https://ghproxy.mirror.skybyte.me/",   // ~1.0 MB/s
+            "https://gh-proxy.gdpicp.top/",          // ~0.6 MB/s
+            "https://github.cnxiaobai.com/",         // ~0.45 MB/s
+            "https://gh.sixyin.com/",
+            "https://sina.dev/",
+            "https://git.669966.xyz/",
             "https://ghfast.top/",
             "https://gh-proxy.com/",
             "https://ghproxy.net/",
