@@ -140,6 +140,11 @@ public class MainActivity extends Activity {
     /** 每次进程启动只自动检查一次 */
     private boolean updateCheckStarted = false;
     private volatile boolean updateChecking = false;
+    /** 上次检查是否失败 / 失败时间：回前台超过 60 秒自动重试一次 */
+    private volatile boolean updateCheckFailed = false;
+    private long lastCheckFailTime = 0L;
+    /** 本次检查是否由手动按钮触发：跳过时给用户可见提示 */
+    private volatile boolean manualCheckActive = false;
     /** 本次启动由分享意图拉起：优先处理分享内容，跳过自动更新 */
     private boolean launchedFromShare = false;
     /** 自动更新下载的资产名；非空表示当前任务来自自动更新 */
@@ -1166,6 +1171,14 @@ public class MainActivity extends Activity {
         });
         card5.addView(autoUpdateCheck);
 
+        Button checkUpdateBtn = plainButton("立即检查更新");
+        checkUpdateBtn.setTextSize(12);
+        checkUpdateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkUpdateNow(true); }
+        });
+        card5.addView(checkUpdateBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         TextView shareHint = new TextView(this);
         shareHint.setText("分享菜单入口：在浏览器或其他 App 中选中链接 →「分享」→ 选择「闪载」，即可带链接直接进入。");
         shareHint.setTextSize(12);
@@ -1304,6 +1317,13 @@ public class MainActivity extends Activity {
         activityResumed = true;
         clipboardReadForResume = false;
         FloatBallService.setAppForeground(true);
+        // 上次自动检查失败：回到前台且超过 60 秒时重试一次，不再静默失败
+        if (updateCheckFailed && !updateChecking && !downloading
+                && prefs().getBoolean("auto_update", true)
+                && System.currentTimeMillis() - lastCheckFailTime > 60000L) {
+            updateCheckStarted = false;
+            autoCheckUpdate();
+        }
         // 后台下载完成的更新包：回到前台后继续安装（P1-3）
         if (pendingUpdateReady) {
             boolean ready = lastPublishedName != null
@@ -3340,29 +3360,65 @@ public class MainActivity extends Activity {
             return;
         }
         if (updateCheckStarted || updateChecking) return;
-        updateCheckStarted = true;
         if (launchedFromShare) {
             appendLog("本次由分享启动，跳过自动更新");
             return;
         }
+        updateCheckStarted = true;
+        checkUpdateNow(false);
+    }
+
+    /** 手动按钮与自动检查共用：真正发起检查，并把结果直接显示在界面上 */
+    private void checkUpdateNow(final boolean manual) {
+        if (updateChecking) {
+            toast("正在检查更新，请稍候");
+            return;
+        }
         updateChecking = true;
+        if (manual) manualCheckActive = true;
+        setStatus("正在检查更新…");
+        appendLog(manual ? "手动检查更新" : "启动时自动检查更新");
+        if (manual) toast("正在检查更新…");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
                     final UpdateInfo info = fetchLatestUpdate();
                     final int cur = currentVersionCode();
-                    if (info.versionCode <= cur) {
-                        appendLog("自动更新：已是最新版本 " + currentVersionName() + " (vc" + cur
-                                + ")，仓库最新 " + info.tag);
-                        return;
-                    }
-                    appendLog("自动更新：发现新版本 " + info.tag + " (vc" + info.versionCode + ")，资产 "
-                            + info.assetName + " " + human(info.size));
                     ui.post(new Runnable() {
-                        @Override public void run() { onUpdateFound(info); }
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            updateCheckFailed = false;
+                            lastCheckFailTime = 0L;
+                            if (info.versionCode <= cur) {
+                                String msg = "已是最新版本 " + currentVersionName()
+                                        + " (vc" + cur + ")，仓库最新 " + info.tag;
+                                setStatus(msg);
+                                if (manual) toast(msg);
+                                appendLog("自动更新：" + msg);
+                            } else {
+                                appendLog("自动更新：发现新版本 " + info.tag + " (vc"
+                                        + info.versionCode + ")，资产 " + info.assetName
+                                        + " " + human(info.size));
+                                if (manual) toast("发现新版本 " + info.tag + "，开始下载");
+                                onUpdateFound(info);
+                            }
+                            manualCheckActive = false;
+                        }
                     });
-                } catch (Exception e) {
-                    appendLog("自动更新检查失败: " + e.getMessage());
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            String reason = e.getMessage() == null ? e.toString() : e.getMessage();
+                            String msg = "检查更新失败：" + reason;
+                            setStatus(msg);
+                            toast(msg);
+                            appendLog("自动更新检查失败: " + reason);
+                            updateCheckFailed = true;
+                            lastCheckFailTime = System.currentTimeMillis();
+                            updateCheckStarted = false;   // 允许回前台时重试
+                            manualCheckActive = false;
+                        }
+                    });
                 } finally {
                     updateChecking = false;
                 }
@@ -3370,32 +3426,42 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /** 检查通过但当前不适合下载时，把原因显示在界面上（手动检查时再弹提示） */
+    private void updateSkip(String reason) {
+        appendLog("自动更新：" + reason);
+        setStatus("自动更新：" + reason);
+        if (manualCheckActive) toast(reason);
+    }
+
     /** 主线程：确认当前没有在进行别的操作后，把新版本 APK 交给内置下载流程 */
     private void onUpdateFound(final UpdateInfo info) {
         if (isFinishing() || isDestroyed()) return;
         String badKey = (info.tag == null ? "" : info.tag) + "|" + info.assetName;
         if (badKey.equals(prefs().getString("update_bad_asset", ""))) {
-            appendLog("自动更新：该版本安装包上次校验未通过，已跳过（" + info.tag + "）");
+            updateSkip("该版本安装包上次校验未通过，已跳过（" + info.tag + "）");
             return;
         }
         // 上次已下载但未安装的更新包：直接安装，不再重复下载（P2-4）
         if (badKey.equals(prefs().getString("update_ready", ""))) {
             if (restoreReadyInstall()) {
                 appendLog("自动更新：检测到已下载未安装的 " + info.assetName + "，直接安装");
+                setStatus("自动更新：正在安装已下载的 " + info.assetName);
+                if (manualCheckActive) toast("已下载未安装，正在调起安装");
                 beginUpdateInstall();
             } else {
                 appendLog("自动更新：已下载的更新包已不存在，将重新下载");
+                setStatus("自动更新：重新下载新版本");
                 prefs().edit().remove("update_ready").remove("update_ready_name")
                         .remove("update_ready_uri").remove("update_ready_file").apply();
             }
             return;
         }
         if (downloading) {
-            appendLog("自动更新：有下载任务进行中，跳过本次自动更新");
+            updateSkip("有下载任务进行中，跳过本次自动更新");
             return;
         }
         if (wifiCheck.isChecked() && !isWifi()) {
-            appendLog("自动更新：已勾选仅 WiFi，当前不是 WiFi，跳过");
+            updateSkip("已勾选仅 WiFi，当前不是 WiFi，跳过");
             return;
         }
         // Android 6–9 首次没有存储权限：暂存更新信息，用户授权后在回调里继续（P2-3）
@@ -3403,7 +3469,7 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED) {
             pendingUpdateInfo = info;
-            appendLog("自动更新：需要存储权限，授权后继续");
+            updateSkip("需要存储权限，授权后继续");
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
             return;
         }
@@ -3422,6 +3488,7 @@ public class MainActivity extends Activity {
             }
             if (onlyMine && mine != null) {
                 appendLog("自动更新：继续上次未完成的新版本下载");
+                setStatus("自动更新：继续上次未完成的新版本下载");
                 pendingUpdateAssetName = info.assetName;
                 pendingUpdateSha256 = info.sha256;
                 pendingUpdateTag = info.tag;
@@ -3434,7 +3501,7 @@ public class MainActivity extends Activity {
                     pendingUpdateTag = null;
                 }
             } else {
-                appendLog("自动更新：有未完成的其他下载任务，跳过本次自动更新");
+                updateSkip("有未完成的其他下载任务，跳过本次自动更新");
             }
             return;
         }
@@ -3443,11 +3510,12 @@ public class MainActivity extends Activity {
         boolean untouchedAuto = autoFilledInput != null && autoFilledInput.equals(in)
                 && candidates.isEmpty();
         if (!in.isEmpty() && !untouchedAuto) {
-            appendLog("自动更新：输入框已有用户内容，跳过本次自动更新");
+            updateSkip("输入框已有用户内容，跳过本次自动更新");
             return;
         }
         if (untouchedAuto) {
             appendLog("自动更新：输入框为剪贴板自动填入，改为下载新版本");
+            setStatus("自动更新：开始下载新版本");
             urlInput.setText("");
         }
         autoFilledInput = null;
@@ -3473,7 +3541,7 @@ public class MainActivity extends Activity {
             pendingUpdateAssetName = null;
             pendingUpdateSha256 = null;
             pendingUpdateTag = null;
-            appendLog("自动更新：下载未能启动（可能缺少权限或被其他任务占用）");
+            updateSkip("下载未能启动（可能缺少权限或被其他任务占用）");
         } else {
             toast("发现新版本 " + info.tag + "，正在自动下载");
         }

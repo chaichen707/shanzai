@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：2.7（versionCode 19）
+- 当前版本：2.8（versionCode 20）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -19,16 +19,18 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-终版安装包：[release/Shanzai-2.7-vc19.apk](release/Shanzai-2.7-vc19.apk)（136,080 字节，SHA-256 `888bfc58badd553eb31a9e9d7b32ed11dcdc6c5e81f5a8d98b2dc5259e8c2115`）。
+终版安装包：[release/Shanzai-2.8-vc20.apk](release/Shanzai-2.8-vc20.apk)（136,080 字节，SHA-256 `1d4435c0c76059dbb8df6e074518950fe01eb5c6e6b2ee3a5468d031037f5d74`）。
 
-- 同为 GitHub Release [v2.7-vc19](../../releases/tag/v2.7-vc19) 的附件，可直接下载
+- 同为 GitHub Release [v2.8-vc20](../../releases/tag/v2.8-vc20) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
 
 ## 自动更新
 
-每次冷启动（不是从后台切回）时，应用按下面的流程自检一次，可在「⑤ 快捷入口 → 每次启动自动检查并下载新版本」里关闭：
+每次冷启动（不是从后台切回）时，应用按下面的流程自检一次，可在「⑤ 快捷入口 → 每次启动自动检查并下载新版本」里关闭；也可随时点「⑤ 快捷入口 → 立即检查更新」手动触发一次（不受开关、启动次数限制）。
+
+**2.8 起检查结果直接显示在界面上**：检查开始显示「正在检查更新…」，结束显示「已是最新版本…」或「检查更新失败：原因」，跳过下载时显示具体原因（如仅 WiFi、有下载任务），不再只写进日志。自动检查失败后，回到应用超过 60 秒会自动重试一次。
 
 1. 请求 GitHub API `repos/chaichen707/shanzai/releases/latest`，取出 `tag_name` 与 `assets` 里的 `.apk`；API 不可用时自动回退解析 `releases/latest` 页面与 `expanded_assets`
 2. 从 tag 或资产文件名解析 `vcNN` 作为远端版本码，与已安装的 `versionCode` 比较；不高于当前版本只记日志，不打扰
@@ -49,10 +51,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（2.7 / versionCode 19）
+├── app/                            当前源码（2.8 / versionCode 20）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（2.7 / vc19）
+├── release/                        正式安装包（2.8 / vc20）
 ├── verify/                         模拟器验证截图
 ├── docs/
 │   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
