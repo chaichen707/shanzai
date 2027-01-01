@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：2.4（versionCode 16）
+- 当前版本：2.5（versionCode 17）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -12,26 +12,43 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 - **DeepSeek 分享解析**：从分享内容中自动提取下载直链；单链接直接解析，多链接弹窗勾选
 - **剪贴板识别**：打开应用时自动识别纯链接、文本中的多个链接以及 DeepSeek 分享链接
 - **多线程下载**：1/2/4/8/16/32 线程可选，分块断点续传，失败自动重试，支持镜像加速
+- **自动更新**：每次启动自动检查本仓库最新 Release，发现新版本直接调用内置下载引擎下载 APK，校验 SHA-256 后引导安装
 - **辅助功能**：悬浮球、下载历史（最近 20 条）、运行日志导出
 
 完整使用说明见 [使用说明.md](使用说明.md)。
 
 ## 下载安装
 
-终版安装包：[release/Shanzai-2.4-vc16.apk](release/Shanzai-2.4-vc16.apk)（123,711 字节，SHA-256 `b7ebb1ee27582f40f5034500df91e1ff49d302efe5ec1a4023cebda5b9af8db4`）。
+终版安装包：[release/Shanzai-2.5-vc17.apk](release/Shanzai-2.5-vc17.apk)（131,903 字节，SHA-256 `61ef245245e71c85ab51b02ef80982a68abeeeddb21e152619554f3493d54d7f`）。
 
-- 同为 GitHub Release [v2.4-vc16](../../releases/tag/v2.4-vc16) 的附件，可直接下载
+- 同为 GitHub Release [v2.5-vc17](../../releases/tag/v2.5-vc17) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
-- 因签名证书变更，覆盖安装旧版前请先卸载一次
+- 首次安装 2.5 后可自动接收后续版本更新，不必再手动下载
+
+## 自动更新
+
+每次冷启动（不是从后台切回）时，应用按下面的流程自检一次，可在「⑤ 快捷入口 → 每次启动自动检查并下载新版本」里关闭：
+
+1. 请求 GitHub API `repos/chaichen707/shanzai/releases/latest`，取出 `tag_name` 与 `assets` 里的 `.apk`；API 不可用时自动回退解析 `releases/latest` 页面与 `expanded_assets`
+2. 从 tag 或资产文件名解析 `vcNN` 作为远端版本码，与已安装的 `versionCode` 比较；不高于当前版本只记日志，不打扰
+3. 发现新版本且当前空闲（无下载、无未完成会话、输入框和候选为空）时，把资产直链填入并走现有内置下载引擎：多线程分块、断点续传、镜像/直连回退、发布到公共「下载」目录，全程在界面上可见
+4. 若 Release API 返回了资产 `digest`（`sha256:...`），发布前校验整个安装包 SHA-256，不通过则判为失败、不安装
+5. 下载完成后调起系统安装器；若尚未允许「安装未知应用」，先弹窗引导去设置，授权返回后自动继续安装
+
+**发布新版本约定**（否则不会触发自动更新）：
+
+- 打新 Release，tag 形如 `vX.Y-vcN`（必须包含 `vcN`，且 `N` 大于已发布版本）
+- 附件放一个 `.apk`，文件名建议同时带 `vcN`（如 `Shanzai-2.6-vc18.apk`）
+- 让 GitHub 生成 digest（上传后自动有），客户端会用它做完整性校验
 
 ## 目录结构
 
 ```text
 .
-├── app/                            当前源码（2.4 / versionCode 16）
+├── app/                            当前源码（2.5 / versionCode 17）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（2.4 / vc16）
+├── release/                        正式安装包（2.5 / vc17）
 ├── verify/                         模拟器验证截图
 ├── docs/
 │   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
@@ -78,5 +95,6 @@ bash build.sh
 ## 说明
 
 - 仓库只保留 `release/` 下的终版 APK，其余 `*.apk` 构建产物不入库。
+- 旧版本 APK 仍留在 GitHub Releases（`v2.4-vc16` 等），仓库目录只随最新版更新。
 - 签名文件（`shanzai.jks`、`.shanzai_pass`）不入库，仓库内 APK 由该证书签名，无法在本地复现同一签名。
 - `docs/snapshots/Shanzai-2.4-vc7.zip` 是历史完整包，内部保留当时构建的 APK，仅作归档。

@@ -15,6 +15,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
@@ -89,7 +90,7 @@ import org.json.JSONObject;
 public class MainActivity extends Activity {
 
     private EditText urlInput, mirrorInput;
-    private CheckBox mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck;
+    private CheckBox mirrorCheck, wifiCheck, floatBallCheck, notifyEntryCheck, autoUpdateCheck;
     private Button parseBtn, pasteBtn, downloadBtn, pauseBtn, cancelBtn, retryFailedBtn,
             selectAllBtn, clearHistoryBtn, exportLogBtn;
     private Spinner threadSpinner, limitSpinner;
@@ -128,6 +129,30 @@ public class MainActivity extends Activity {
     private long lastSaveTime = 0;
     private final List<String> recentLogs = new ArrayList<>();
     private final Object logLock = new Object();
+
+    // ---------------- 自动更新状态 ----------------
+    private static final String UPDATE_OWNER = "chaichen707";
+    private static final String UPDATE_REPO = "shanzai";
+    /** 每次进程启动只自动检查一次 */
+    private boolean updateCheckStarted = false;
+    private volatile boolean updateChecking = false;
+    /** 本次启动由分享意图拉起：优先处理分享内容，跳过自动更新 */
+    private boolean launchedFromShare = false;
+    /** 自动更新下载的资产名；非空表示当前任务来自自动更新 */
+    private volatile String pendingUpdateAssetName = null;
+    /** 自动更新安装包的期望 SHA-256（来自 Release API digest，可为空） */
+    private volatile String pendingUpdateSha256 = null;
+    /** 下载完成且成功后自动调起安装 */
+    private volatile boolean pendingUpdateInstall = false;
+    private boolean autoStartingUpdate = false;
+    /** publishToDownloads 成功后的落点，供自动更新安装使用 */
+    private volatile Uri lastPublishedUri = null;
+    private volatile File lastPublishedFile = null;
+    private volatile String lastPublishedName = null;
+    /** 待安装的新版本安装包（下载完成后写入，授权返回后继续安装） */
+    private Uri installUri = null;
+    private File installFile = null;
+    private boolean pendingInstallAfterGrant = false;
 
     private static final String UA =
             "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
@@ -215,6 +240,12 @@ public class MainActivity extends Activity {
         }
         refreshControls();
         restoreEntries();
+        // 每次启动（新建界面）自动检查仓库最新 Release；由分享拉起时跳过，避免覆盖用户正在处理的内容
+        if (savedInstanceState == null) {
+            ui.postDelayed(new Runnable() {
+                @Override public void run() { autoCheckUpdate(); }
+            }, 1200L);
+        }
         if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29) {
             if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -235,6 +266,7 @@ public class MainActivity extends Activity {
                 || !"text/plain".equals(intent.getType())) return;
         String text = intent.getStringExtra(Intent.EXTRA_TEXT);
         if (text == null || text.trim().isEmpty()) return;
+        launchedFromShare = true;
         // 从后台/分享任务启动时不读取剪贴板，避免覆盖分享内容
         if (!activityResumed) skipClipboardOnce = true;
 
@@ -1088,6 +1120,19 @@ public class MainActivity extends Activity {
         });
         card5.addView(notifyEntryCheck);
 
+        autoUpdateCheck = new CheckBox(this);
+        autoUpdateCheck.setText("每次启动自动检查并下载新版本（GitHub 仓库最新 Release 的 APK）");
+        autoUpdateCheck.setTextSize(12);
+        autoUpdateCheck.setTextColor(Color.parseColor("#37474F"));
+        autoUpdateCheck.setPadding(0, dp(6), 0, 0);
+        autoUpdateCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                prefs().edit().putBoolean("auto_update", autoUpdateCheck.isChecked()).apply();
+                appendLog("自动更新已" + (autoUpdateCheck.isChecked() ? "开启" : "关闭"));
+            }
+        });
+        card5.addView(autoUpdateCheck);
+
         TextView shareHint = new TextView(this);
         shareHint.setText("分享菜单入口：在浏览器或其他 App 中选中链接 →「分享」→ 选择「闪载」，即可带链接直接进入。");
         shareHint.setTextSize(12);
@@ -1209,6 +1254,7 @@ public class MainActivity extends Activity {
     }
 
     private void restoreEntries() {
+        autoUpdateCheck.setChecked(prefs().getBoolean("auto_update", true));
         if (prefs().getBoolean("notify", false)) {
             notifyEntryCheck.setChecked(true);
             setEntryNotification(true);
@@ -1225,6 +1271,15 @@ public class MainActivity extends Activity {
         activityResumed = true;
         clipboardReadForResume = false;
         FloatBallService.setAppForeground(true);
+        if (pendingInstallAfterGrant) {
+            pendingInstallAfterGrant = false;
+            if (Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
+                appendLog("自动更新：已获得安装权限，继续安装");
+                launchInstaller();
+            } else {
+                appendLog("自动更新：未开启「允许安装未知应用」，可到下载目录手动安装");
+            }
+        }
     }
 
     /**
@@ -1308,7 +1363,8 @@ public class MainActivity extends Activity {
         try {
             StringBuilder sb = new StringBuilder();
             sb.append("=== 闪载 日志 ===\n");
-            sb.append("版本: 2.4 (versionCode 16)\n");
+            sb.append("版本: ").append(currentVersionName()).append(" (versionCode ")
+                    .append(currentVersionCode()).append(")\n");
             sb.append("设备: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
             sb.append("Android: ").append(Build.VERSION.RELEASE)
                     .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
@@ -1411,6 +1467,10 @@ public class MainActivity extends Activity {
     }
 
     private void autoFillFromClipboard() {
+        if (pendingUpdateInstall) {
+            appendLog("自动更新进行中，暂不处理剪贴板");
+            return;
+        }
         String t = clipboardText();
         if (t == null) return;
         t = t.trim();
@@ -1982,6 +2042,24 @@ public class MainActivity extends Activity {
         return String.format(Locale.ROOT, "%.2f GB", b / 1024.0 / 1024 / 1024);
     }
 
+    private static String sha256File(File f) throws IOException {
+        InputStream in = new FileInputStream(f);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte x : d) sb.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("设备不支持 SHA-256");
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
     private static String fmtDuration(long sec) {
         if (sec < 0) return "未知";
         if (sec < 60) return sec + "秒";
@@ -2042,7 +2120,7 @@ public class MainActivity extends Activity {
         if (wifiCheck.isChecked() && !isWifi()) {
             toast("已勾选仅 WiFi，当前不是 WiFi 网络"); return;
         }
-        if (Build.VERSION.SDK_INT >= 33
+        if (!autoStartingUpdate && Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
@@ -2099,6 +2177,9 @@ public class MainActivity extends Activity {
 
     private void doCancel() {
         cancelled = true;
+        pendingUpdateInstall = false;
+        pendingUpdateAssetName = null;
+        pendingUpdateSha256 = null;
         if (!downloading) {
             cleanupParts();
             clearSession();
@@ -2239,6 +2320,17 @@ public class MainActivity extends Activity {
                         if (!wasCancelled && !wasPaused) {
                             Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
                         }
+                        if (!wasCancelled && !wasPaused && pendingUpdateInstall) {
+                            pendingUpdateInstall = false;
+                            pendingUpdateAssetName = null;
+                            pendingUpdateSha256 = null;
+                            if (ffail == 0) {
+                                appendLog("自动更新：新版本下载完成，准备安装");
+                                beginUpdateInstall();
+                            } else {
+                                appendLog("自动更新：新版本下载失败，跳过自动安装");
+                            }
+                        }
                         refreshControls();
                     }
                 });
@@ -2257,9 +2349,12 @@ public class MainActivity extends Activity {
     }
 
     private static class ReleaseAsset {
-        final String name, url;
+        final String name, url, digest;
         final long size;
-        ReleaseAsset(String name, String url, long size) { this.name = name; this.url = url; this.size = size; }
+        ReleaseAsset(String name, String url, long size) { this(name, url, size, ""); }
+        ReleaseAsset(String name, String url, long size, String digest) {
+            this.name = name; this.url = url; this.size = size; this.digest = digest == null ? "" : digest;
+        }
     }
 
     /** 若 URL 带镜像前缀，剥离出原始 github.com 地址 */
@@ -2371,7 +2466,8 @@ public class MainActivity extends Activity {
                     String name = o.optString("name", "");
                     String url = o.optString("browser_download_url", "");
                     long size = o.optLong("size", -1);
-                    if (!name.isEmpty() && !url.isEmpty()) list.add(new ReleaseAsset(name, url, size));
+                    String digest = o.optString("digest", "");
+                    if (!name.isEmpty() && !url.isEmpty()) list.add(new ReleaseAsset(name, url, size, digest));
                 }
             }
             if (!list.isEmpty()) return list;
@@ -2901,6 +2997,9 @@ public class MainActivity extends Activity {
                 values.put(MediaStore.Downloads.IS_PENDING, 0);
                 int rows = getContentResolver().update(uri, values, null, null);
                 if (rows <= 0) throw new IOException("无法提交下载目录条目");
+                lastPublishedUri = uri;
+                lastPublishedFile = null;
+                lastPublishedName = name;
                 uri = null;   // 提交成功，不在 finally 里删除
             } finally {
                 if (uri != null) {
@@ -2928,6 +3027,9 @@ public class MainActivity extends Activity {
                 if (dst.exists() && !dst.delete()) throw new IOException("无法覆盖同名文件: " + dst.getName());
                 if (!tmpOut.renameTo(dst)) throw new IOException("重命名失败: " + dst.getName());
                 ok = true;
+                lastPublishedUri = null;
+                lastPublishedFile = dst;
+                lastPublishedName = dst.getName();
             } finally {
                 if (out != null) {
                     try { out.close(); } catch (Exception ignored) {}
@@ -2947,6 +3049,257 @@ public class MainActivity extends Activity {
     }
 
 
+
+    // ---------------- 自动更新：每次启动检查仓库最新 Release 并下载 APK ----------------
+
+    private static class UpdateInfo {
+        int versionCode;
+        String tag;
+        String assetName;
+        String url;
+        long size;
+        String sha256;   // 来自 Release API 的 digest（可能为空，为空时跳过校验）
+    }
+
+    /** 从 tag / 资产文件名中取 vcNN 的版本码，取不到返回 -1 */
+    private static int parseVc(String s) {
+        if (s == null) return -1;
+        Matcher m = Pattern.compile("(?i)vc(\\d+)").matcher(s);
+        int best = -1;
+        while (m.find()) {
+            try {
+                int v = Integer.parseInt(m.group(1));
+                if (v > best) best = v;
+            } catch (NumberFormatException ignored) {}
+        }
+        return best;
+    }
+
+    @SuppressWarnings("deprecation")
+    private int currentVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= 28) return (int) pi.getLongVersionCode();
+            return pi.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private String currentVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "?" : pi.versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    /** 读取仓库最新 Release，取 APK 资产与版本码（API 失败时 fetchReleaseAssets 会回退 HTML 解析） */
+    private UpdateInfo fetchLatestUpdate() throws Exception {
+        String[] tagOut = new String[]{""};
+        List<ReleaseAsset> assets = fetchReleaseAssets(
+                new ReleaseLink(UPDATE_OWNER, UPDATE_REPO, null, null), tagOut);
+        String tag = tagOut[0] == null ? "" : tagOut[0];
+        ReleaseAsset best = null;
+        int bestVc = -1;
+        for (ReleaseAsset a : assets) {
+            if (a.name == null || !lower(a.name).endsWith(".apk")) continue;
+            int vc = parseVc(a.name);
+            if (best == null || vc > bestVc || (vc == bestVc && a.size > best.size)) {
+                best = a;
+                bestVc = vc;
+            }
+        }
+        if (best == null) throw new IOException("最新 Release(" + tag + ") 中没有 APK 资产");
+        int vc = parseVc(tag);
+        if (vc < 0) vc = bestVc;
+        if (vc < 0) throw new IOException("无法从版本标签识别 versionCode: " + tag);
+        UpdateInfo info = new UpdateInfo();
+        info.tag = tag;
+        info.versionCode = vc;
+        info.assetName = best.name;
+        info.url = best.url;
+        info.size = best.size;
+        String dg = lower(best.digest);
+        if (dg.startsWith("sha256:")) info.sha256 = dg.substring("sha256:".length()).trim();
+        return info;
+    }
+
+    /** 每次启动调用一次：检查仓库最新 Release，比当前版本新则自动用内置下载引擎下载并引导安装 */
+    private void autoCheckUpdate() {
+        if (!prefs().getBoolean("auto_update", true)) {
+            appendLog("自动更新已关闭，跳过检查");
+            return;
+        }
+        if (updateCheckStarted || updateChecking) return;
+        updateCheckStarted = true;
+        if (launchedFromShare) {
+            appendLog("本次由分享启动，跳过自动更新");
+            return;
+        }
+        updateChecking = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final UpdateInfo info = fetchLatestUpdate();
+                    final int cur = currentVersionCode();
+                    if (info.versionCode <= cur) {
+                        appendLog("自动更新：已是最新版本 " + currentVersionName() + " (vc" + cur
+                                + ")，仓库最新 " + info.tag);
+                        return;
+                    }
+                    appendLog("自动更新：发现新版本 " + info.tag + " (vc" + info.versionCode + ")，资产 "
+                            + info.assetName + " " + human(info.size));
+                    ui.post(new Runnable() {
+                        @Override public void run() { onUpdateFound(info); }
+                    });
+                } catch (Exception e) {
+                    appendLog("自动更新检查失败: " + e.getMessage());
+                } finally {
+                    updateChecking = false;
+                }
+            }
+        }).start();
+    }
+
+    /** 主线程：确认当前没有在进行别的操作后，把新版本 APK 交给内置下载流程 */
+    private void onUpdateFound(final UpdateInfo info) {
+        if (isFinishing() || isDestroyed()) return;
+        if (downloading) {
+            appendLog("自动更新：有下载任务进行中，跳过本次自动更新");
+            return;
+        }
+        if (wifiCheck.isChecked() && !isWifi()) {
+            appendLog("自动更新：已勾选仅 WiFi，当前不是 WiFi，跳过");
+            return;
+        }
+        if (hasUnfinished()) {
+            Task mine = null;
+            boolean onlyMine = true;
+            for (Task t : tasks) {
+                if (t.status == 1) continue;
+                if (mine == null && t.status == 0 && t.name != null && t.name.equals(info.assetName)) {
+                    mine = t;
+                } else {
+                    onlyMine = false;
+                }
+            }
+            if (onlyMine && mine != null) {
+                appendLog("自动更新：继续上次未完成的新版本下载");
+                pendingUpdateAssetName = info.assetName;
+                pendingUpdateSha256 = info.sha256;
+                pendingUpdateInstall = true;
+                doResume();
+                if (!downloading) {
+                    pendingUpdateInstall = false;
+                    pendingUpdateAssetName = null;
+                    pendingUpdateSha256 = null;
+                }
+            } else {
+                appendLog("自动更新：有未完成的其他下载任务，跳过本次自动更新");
+            }
+            return;
+        }
+        if (!urlInput.getText().toString().trim().isEmpty() || !candidates.isEmpty()) {
+            appendLog("自动更新：输入框或候选列表已有内容，跳过本次自动更新");
+            return;
+        }
+        pendingUpdateAssetName = info.assetName;
+        pendingUpdateSha256 = info.sha256;
+        pendingUpdateInstall = true;
+        urlInput.setText(info.url);
+        candidates.clear();
+        checkBoxes.clear();
+        resultList.removeAllViews();
+        candidates.add(new Candidate(info.url, info.assetName, info.size));
+        showCandidates();
+        appendLog("自动更新：开始下载 " + info.assetName + "（vc" + info.versionCode + "）");
+        autoStartingUpdate = true;
+        try {
+            startDownload();
+        } finally {
+            autoStartingUpdate = false;
+        }
+        if (!downloading) {
+            pendingUpdateInstall = false;
+            pendingUpdateAssetName = null;
+            pendingUpdateSha256 = null;
+            appendLog("自动更新：下载未能启动（可能缺少权限或被其他任务占用）");
+        } else {
+            toast("发现新版本 " + info.tag + "，正在自动下载");
+        }
+    }
+
+    /** 新版本下载完成：先确认可安装未知应用，再调起系统安装器 */
+    private void beginUpdateInstall() {
+        if (lastPublishedUri == null && lastPublishedFile == null) {
+            appendLog("自动更新：未找到已下载的安装包");
+            toast("新版本已下载，请到下载目录手动安装");
+            return;
+        }
+        installUri = lastPublishedUri;
+        installFile = lastPublishedFile;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            appendLog("自动更新：尚未允许安装未知应用，弹出引导");
+            showInstallPermissionDialog();
+            return;
+        }
+        launchInstaller();
+    }
+
+    private void showInstallPermissionDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("安装新版本")
+                .setMessage("新版本安装包已下载完成。\n请允许「闪载」安装应用：进入设置后打开「允许来自此来源的应用」，返回本应用会自动继续安装。")
+                .setPositiveButton("前往设置", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        pendingInstallAfterGrant = true;
+                        try {
+                            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (Exception e) {
+                            pendingInstallAfterGrant = false;
+                            logThrowable("打开未知来源设置失败", e);
+                            toast("请到系统设置中允许本应用安装应用");
+                        }
+                    }
+                })
+                .setNegativeButton("稍后", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        appendLog("自动更新：用户暂缓安装，可到下载目录手动安装");
+                    }
+                })
+                .show();
+    }
+
+    private void launchInstaller() {
+        Uri uri = null;
+        if (Build.VERSION.SDK_INT >= 29 && installUri != null) {
+            uri = installUri;
+        } else if (installFile != null) {
+            uri = UpdateFileProvider.uriFor(installFile);
+        } else {
+            uri = installUri;
+        }
+        if (uri == null) {
+            toast("安装包不可用，请到下载目录手动安装");
+            return;
+        }
+        pendingInstallAfterGrant = false;
+        Intent it = new Intent(Intent.ACTION_VIEW);
+        it.setDataAndType(uri, "application/vnd.android.package-archive");
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(it);
+            appendLog("自动更新：已调起系统安装器 " + lastPublishedName);
+            toast("新版本已下载完成，请按系统提示安装");
+        } catch (Exception e) {
+            logThrowable("调起安装器失败", e);
+            toast("无法调起安装器，请到下载目录手动安装");
+        }
+    }
 
     // ---------------- 第一批新增：校验 / 重试 / 合并 / 清理 ----------------
 
@@ -3046,6 +3399,14 @@ public class MainActivity extends Activity {
             throw new IOException("文件长度校验失败：期望 " + t.size + " 字节，实际 " + len + " 字节");
         }
         if (t.size <= 0) t.size = len;   // 长度未知：以实收字节为准
+        String wantSha = pendingUpdateSha256;
+        if (wantSha != null && pendingUpdateAssetName != null && pendingUpdateAssetName.equals(t.name)) {
+            String gotSha = sha256File(tmp);
+            if (!wantSha.equalsIgnoreCase(gotSha)) {
+                throw new IOException("自动更新安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + gotSha);
+            }
+            appendLog("自动更新：安装包 SHA-256 校验通过");
+        }
         publishToDownloads(tmp, t.name, len);
         deleteTaskTemp(t);
         appendLog("校验通过并已发布: " + t.name + " (" + human(len)
