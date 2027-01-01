@@ -1001,6 +1001,19 @@ public class MainActivity extends Activity {
         mirrorCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
+                prefs().edit().putBoolean("mirror_on", mirrorCheck.isChecked()).apply();
+            }
+        });
+        // 恢复上次会话的镜像设置，并随输入实时保存（P2-1）
+        mirrorCheck.setChecked(prefs().getBoolean("mirror_on", false));
+        mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
+        String savedPrefix = prefs().getString("mirror_prefix", null);
+        if (savedPrefix != null && !savedPrefix.isEmpty()) mirrorInput.setText(savedPrefix);
+        mirrorInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a2, int b2, int c2) {}
+            @Override public void onTextChanged(CharSequence c, int a2, int b2, int c2) {}
+            @Override public void afterTextChanged(android.text.Editable e2) {
+                prefs().edit().putString("mirror_prefix", e2.toString()).apply();
             }
         });
 
@@ -2250,6 +2263,8 @@ public class MainActivity extends Activity {
         pendingUpdateReadyName = null;
         pendingUpdateInfo = null;
         cancelUpdateReadyNotification();
+        prefs().edit().remove("update_ready").remove("update_ready_name")
+                .remove("update_ready_uri").remove("update_ready_file").apply();
         if (!downloading) {
             cleanupParts();
             clearSession();
@@ -2407,11 +2422,25 @@ public class MainActivity extends Activity {
                             Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
                         }
                         if (!wasCancelled && !wasPaused && pendingUpdateInstall) {
+                            final String doneTag = pendingUpdateTag;
+                            final String doneAsset = pendingUpdateAssetName;
                             pendingUpdateInstall = false;
                             pendingUpdateAssetName = null;
                             pendingUpdateSha256 = null;
                             pendingUpdateTag = null;
                             if (ffail == 0) {
+                                // 记录“已下载未安装”的更新包：下次启动直接安装，不再重复下载（P2-4）
+                                try {
+                                    prefs().edit()
+                                            .putString("update_ready", (doneTag == null ? "" : doneTag)
+                                                    + "|" + doneAsset)
+                                            .putString("update_ready_name", lastPublishedName)
+                                            .putString("update_ready_uri",
+                                                    lastPublishedUri == null ? "" : lastPublishedUri.toString())
+                                            .putString("update_ready_file",
+                                                    lastPublishedFile == null ? "" : lastPublishedFile.getAbsolutePath())
+                                            .apply();
+                                } catch (Exception ignored) {}
                                 appendLog("自动更新：新版本下载完成");
                                 if (activityResumed && !isFinishing() && !isDestroyed()) {
                                     pendingUpdateReady = false;
@@ -3349,6 +3378,18 @@ public class MainActivity extends Activity {
             appendLog("自动更新：该版本安装包上次校验未通过，已跳过（" + info.tag + "）");
             return;
         }
+        // 上次已下载但未安装的更新包：直接安装，不再重复下载（P2-4）
+        if (badKey.equals(prefs().getString("update_ready", ""))) {
+            if (restoreReadyInstall()) {
+                appendLog("自动更新：检测到已下载未安装的 " + info.assetName + "，直接安装");
+                beginUpdateInstall();
+            } else {
+                appendLog("自动更新：已下载的更新包已不存在，将重新下载");
+                prefs().edit().remove("update_ready").remove("update_ready_name")
+                        .remove("update_ready_uri").remove("update_ready_file").apply();
+            }
+            return;
+        }
         if (downloading) {
             appendLog("自动更新：有下载任务进行中，跳过本次自动更新");
             return;
@@ -3436,6 +3477,32 @@ public class MainActivity extends Activity {
         } else {
             toast("发现新版本 " + info.tag + "，正在自动下载");
         }
+    }
+
+    /** 从 prefs 恢复上次下载完成的更新包落点，有效返回 true 并填充 lastPublished* 字段 */
+    private boolean restoreReadyInstall() {
+        lastPublishedUri = null;
+        lastPublishedFile = null;
+        lastPublishedName = prefs().getString("update_ready_name", "");
+        String uriS = prefs().getString("update_ready_uri", "");
+        if (!uriS.isEmpty()) {
+            try {
+                Uri u = Uri.parse(uriS);
+                if (getContentResolver().openFileDescriptor(u, "r") != null) {
+                    lastPublishedUri = u;
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        String fileS = prefs().getString("update_ready_file", "");
+        if (!fileS.isEmpty()) {
+            File f = new File(fileS);
+            if (f.exists() && f.length() > 0) {
+                lastPublishedFile = f;
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 新版本下载完成：先确认可安装未知应用，再调起系统安装器 */
