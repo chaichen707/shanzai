@@ -107,6 +107,9 @@ public class MainActivity extends Activity {
     private View scrim;
     private LinearLayout drawerPanel;
     private TextView selectedCountText, progressPct;
+    private TextView refreshBtn;               // 主页右上角手动检查更新
+    private Button checkUpdateBtn;             // 抽屉「工具与关于」立即检查更新
+    private View rowThreads, rowLimit;         // 下载参数行（受显示开关控制）
     private boolean drawerOpen = false;
     private boolean logExpanded = false;
 
@@ -1017,7 +1020,7 @@ public class MainActivity extends Activity {
         header.addView(titleCol, tlp);
 
         // 右上角：手动检查更新（主页角落快捷入口，抽屉「工具与关于」里保留完整入口）
-        TextView refreshBtn = new TextView(this);
+        refreshBtn = new TextView(this);
         refreshBtn.setText("↻");
         refreshBtn.setTextSize(18);
         refreshBtn.setTypeface(null, Typeface.BOLD);
@@ -1243,16 +1246,36 @@ public class MainActivity extends Activity {
         dHead.addView(dClose, new LinearLayout.LayoutParams(dp(36), dp(36)));
         drawerRoot.addView(dHead);
 
+        // 分组 0：显示哪些设置项（元设置，永远显示；控制其他设置项的显隐）
+        LinearLayout dCard0 = newCard("显示哪些设置项");
+        TextView showHint = new TextView(this);
+        showHint.setText("取消勾选即可隐藏对应设置项；随时回来重新打开，立即生效。");
+        showHint.setTextSize(11);
+        showHint.setTextColor(TEXT_SUB);
+        showHint.setPadding(0, 0, 0, dp(6));
+        dCard0.addView(showHint);
+        addShowToggle(dCard0, "线程数", "show_threads");
+        addShowToggle(dCard0, "限速", "show_limit");
+        addShowToggle(dCard0, "仅 WiFi 下载", "show_wifi");
+        addShowToggle(dCard0, "镜像加速", "show_mirror");
+        addShowToggle(dCard0, "自定义镜像前缀", "show_mirror_prefix");
+        addShowToggle(dCard0, "悬浮球入口", "show_float");
+        addShowToggle(dCard0, "通知栏常驻入口", "show_notify");
+        addShowToggle(dCard0, "自动更新开关", "show_auto_update");
+        addShowToggle(dCard0, "立即检查更新按钮", "show_check_update");
+        addShowToggle(dCard0, "导出日志按钮", "show_export_log");
+        drawerRoot.addView(dCard0);
+
         // 分组 1：下载参数
         LinearLayout dCard1 = newCard("下载参数");
-        LinearLayout dRow1 = new LinearLayout(this);
-        dRow1.setOrientation(LinearLayout.HORIZONTAL);
-        dRow1.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout rowThreads = new LinearLayout(this);
+        rowThreads.setOrientation(LinearLayout.HORIZONTAL);
+        rowThreads.setGravity(Gravity.CENTER_VERTICAL);
         TextView tv = new TextView(this);
         tv.setText("线程");
         tv.setTextSize(13);
         tv.setTextColor(TEXT_MAIN);
-        dRow1.addView(tv);
+        rowThreads.addView(tv);
         threadSpinner = new Spinner(this);
         threadSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item,
@@ -1260,20 +1283,32 @@ public class MainActivity extends Activity {
         threadSpinner.setSelection(3);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.leftMargin = dp(4);
-        dRow1.addView(threadSpinner, slp);
+        rowThreads.addView(threadSpinner, slp);
+        rowThreads.setVisibility(showPref("show_threads") ? View.VISIBLE : View.GONE);
+        rowThreads.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dCard1.addView(rowThreads);
+        this.rowThreads = rowThreads;
+
+        LinearLayout rowLimit = new LinearLayout(this);
+        rowLimit.setOrientation(LinearLayout.HORIZONTAL);
+        rowLimit.setGravity(Gravity.CENTER_VERTICAL);
         TextView tv2 = new TextView(this);
         tv2.setText("限速");
         tv2.setTextSize(13);
         tv2.setTextColor(TEXT_MAIN);
-        tv2.setPadding(dp(8), 0, 0, 0);
-        dRow1.addView(tv2);
+        rowLimit.addView(tv2);
         limitSpinner = new Spinner(this);
         limitSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"不限", "512KB/s", "1MB/s", "2MB/s", "5MB/s"}));
         limitSpinner.setSelection(0);
-        dRow1.addView(limitSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        dCard1.addView(dRow1);
+        rowLimit.addView(limitSpinner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rowLimit.setVisibility(showPref("show_limit") ? View.VISIBLE : View.GONE);
+        rowLimit.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dCard1.addView(rowLimit);
+        this.rowLimit = rowLimit;
 
         wifiCheck = new CheckBox(this);
         wifiCheck.setText("仅 WiFi 下载");
@@ -1296,13 +1331,12 @@ public class MainActivity extends Activity {
         dCard1.addView(mirrorInput);
         mirrorCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
                 prefs().edit().putBoolean("mirror_on", mirrorCheck.isChecked()).apply();
+                applyRowVisibility();
             }
         });
         // 恢复上次会话的镜像设置，并随输入实时保存（P2-1）
         mirrorCheck.setChecked(prefs().getBoolean("mirror_on", false));
-        mirrorInput.setVisibility(mirrorCheck.isChecked() ? View.VISIBLE : View.GONE);
         String savedPrefix = prefs().getString("mirror_prefix", null);
         if (savedPrefix != null && !savedPrefix.isEmpty()) mirrorInput.setText(savedPrefix);
         mirrorInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -1387,7 +1421,7 @@ public class MainActivity extends Activity {
         });
         dCard4.addView(autoUpdateCheck);
 
-        Button checkUpdateBtn = plainButton("立即检查更新");
+        checkUpdateBtn = plainButton("立即检查更新");
         checkUpdateBtn.setTextSize(12);
         checkUpdateBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { checkUpdateNow(true); }
@@ -1414,6 +1448,7 @@ public class MainActivity extends Activity {
         drawerPanel.addView(drawerScroll);
         rootFrame.addView(drawerPanel, dlp);
         drawerPanel.setTranslationX(-drawerW);   // 初始藏在屏幕左侧外
+        applyRowVisibility();
         drawerOpen = false;
         logExpanded = false;
 
@@ -1443,6 +1478,41 @@ public class MainActivity extends Activity {
         drawerPanel.animate().translationX(-drawerPanel.getWidth()).setDuration(200)
                 .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
                 .start();
+    }
+
+    /** 设置项显隐偏好：默认全部显示 */
+    private boolean showPref(String key) { return prefs().getBoolean(key, true); }
+
+    private void addShowToggle(LinearLayout parent, String label, final String key) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText("显示：" + label);
+        cb.setTextSize(12);
+        cb.setTextColor(COL_CHECK_TEXT);
+        cb.setChecked(showPref(key));
+        cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(CompoundButton b, boolean isChecked) {
+                prefs().edit().putBoolean(key, isChecked).apply();
+                applyRowVisibility();
+                toast(label + (isChecked ? " 已显示" : " 已隐藏"));
+            }
+        });
+        parent.addView(cb);
+    }
+
+    /** 按显示开关偏好统一应用各设置项可见性（镜像前缀额外跟随镜像开关状态） */
+    private void applyRowVisibility() {
+        wifiCheck.setVisibility(showPref("show_wifi") ? View.VISIBLE : View.GONE);
+        mirrorCheck.setVisibility(showPref("show_mirror") ? View.VISIBLE : View.GONE);
+        mirrorInput.setVisibility((showPref("show_mirror") && mirrorCheck.isChecked()
+                && showPref("show_mirror_prefix")) ? View.VISIBLE : View.GONE);
+        if (rowThreads != null) rowThreads.setVisibility(showPref("show_threads") ? View.VISIBLE : View.GONE);
+        if (rowLimit != null) rowLimit.setVisibility(showPref("show_limit") ? View.VISIBLE : View.GONE);
+        floatBallCheck.setVisibility(showPref("show_float") ? View.VISIBLE : View.GONE);
+        notifyEntryCheck.setVisibility(showPref("show_notify") ? View.VISIBLE : View.GONE);
+        autoUpdateCheck.setVisibility(showPref("show_auto_update") ? View.VISIBLE : View.GONE);
+        if (checkUpdateBtn != null) checkUpdateBtn.setVisibility(showPref("show_check_update") ? View.VISIBLE : View.GONE);
+        if (refreshBtn != null) refreshBtn.setVisibility(showPref("show_check_update") ? View.VISIBLE : View.GONE);
+        if (exportLogBtn != null) exportLogBtn.setVisibility(showPref("show_export_log") ? View.VISIBLE : View.GONE);
     }
 
     private void updateSelectedCount() {
