@@ -1032,15 +1032,6 @@ public class MainActivity extends Activity {
         header.setElevation(dp(3));
         header.setPadding(dp(10), dp(10), dp(16), dp(10));
 
-        TextView menuBtn = new TextView(this);
-        menuBtn.setText("≡");
-        menuBtn.setTextSize(22);
-        menuBtn.setTypeface(null, Typeface.BOLD);
-        menuBtn.setTextColor(Color.WHITE);
-        menuBtn.setGravity(Gravity.CENTER);
-        menuBtn.setBackground(roundRect(Color.parseColor("#33FFFFFF"), 12));
-        header.addView(menuBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
@@ -1050,7 +1041,7 @@ public class MainActivity extends Activity {
         title.setTextColor(Color.WHITE);
         titleCol.addView(title);
         TextView subtitle = new TextView(this);
-        subtitle.setText("粘贴链接 → 解析 → 下载 · 点 ≡ 打开设置与历史");
+        subtitle.setText("粘贴链接 → 解析 → 下载 · 从屏幕左边缘向右滑打开设置与历史");
         subtitle.setTextSize(11);
         subtitle.setTextColor(Color.parseColor("#D6E9FF"));
         subtitle.setPadding(0, dp(2), 0, 0);
@@ -1546,11 +1537,6 @@ public class MainActivity extends Activity {
         applyRowVisibility();
         drawerOpen = false;
         logExpanded = false;
-
-        menuBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openDrawer(); }
-        }
-        );
     }
 
     // ---------------- 侧边栏（原生抽屉） ----------------
