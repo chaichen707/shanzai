@@ -86,6 +86,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -137,7 +139,7 @@ public class MainActivity extends Activity {
     private boolean logExpanded = false;
 
     // ---------------- 订阅式常驻更新（MAA / 终末地） ----------------
-    private final List<Subscription> subscriptions = new ArrayList<>();
+    private final List<Subscription> subscriptions = new CopyOnWriteArrayList<>();
     private ExecutorService subPool;               // 订阅专用小队列，与手动下载会话隔离
     private long lastSubCheckTime = 0L;            // onResume 节流：10 分钟内不重复
     private LinearLayout subListContainer;
@@ -237,7 +239,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     // 会话状态
-    private final List<Task> tasks = new ArrayList<>();
+    private final List<Task> tasks = new CopyOnWriteArrayList<>();
     private int sessionThreads = 8;
     private boolean sessionMirrorOn = false;
     private String sessionMirrorPrefix = "";
@@ -246,7 +248,7 @@ public class MainActivity extends Activity {
     private long sessionLimit = 0;
     private Throttle throttle = new Throttle(0);
     // 测速缓存：key=完整镜像 URL，value=吞吐(B/s)；-2 表示本次会话已测失败
-    private final Map<String, Long> mirrorSpeedCache = new HashMap<>();
+    private final Map<String, Long> mirrorSpeedCache = new ConcurrentHashMap<>();
 
     private ExecutorService pool;
     private volatile boolean cancelled = false;
@@ -561,6 +563,10 @@ public class MainActivity extends Activity {
             if (i == pos.length - 1) return size - 1;
             return Math.min(size - 1, (long) (i + 1) * CHUNK_BYTES - 1);
         }
+        /** BUG-019：进度写入统一在对象锁内，与 saveSession 的 synchronized(t) 读取对称 */
+        synchronized void addPos(int idx, long n) { if (idx >= 0 && idx < pos.length) pos[idx] += n; }
+        synchronized void setPos(int idx, long v) { if (idx >= 0 && idx < pos.length) pos[idx] = v; }
+        synchronized long posAt(int idx) { return idx >= 0 && idx < pos.length ? pos[idx] : 0; }
         void resetPos() {
             for (int i = 0; i < pos.length; i++) pos[i] = start(i);
         }
@@ -594,7 +600,8 @@ public class MainActivity extends Activity {
             if (winBytes >= quota) {
                 long elapsed = System.currentTimeMillis() - winStart;
                 if (elapsed < 250) {
-                    try { wait(250 - elapsed); } catch (InterruptedException ignored) {}
+                    try { wait(250 - elapsed); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }   // BUG-076：恢复中断标志
                 }
                 winStart = System.currentTimeMillis();
                 winBytes = 0;
@@ -803,7 +810,10 @@ public class MainActivity extends Activity {
                     while ((n = in.read(buf)) > 0) {
                         bos.write(buf, 0, n);
                         total += n;
-                        if (total > 4 * 1024 * 1024) break;
+                        if (total > 4 * 1024 * 1024) {
+                            appendLog("分享响应超过 4MB，已截断解析");   // BUG-101
+                            break;
+                        }
                     }
                 } finally {
                     try { in.close(); } catch (Exception ignored) {}
@@ -2489,7 +2499,10 @@ public class MainActivity extends Activity {
         }
         if (pendingInstallAfterGrant) {
             pendingInstallAfterGrant = false;
-            if (Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
+            // BUG-097：前往设置授权的往返期间，installUri/installFile 可能被订阅安装流程改写
+            if (installUri == null && installFile == null) {
+                appendLog("自动更新：安装目标已失效，取消本次安装");
+            } else if (Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
                 appendLog("自动更新：已获得安装权限，继续安装");
                 launchInstaller();
             } else {
@@ -2565,6 +2578,9 @@ public class MainActivity extends Activity {
     }
 
     private void refreshControls() {
+        // BUG-087：后台线程/延迟回调可能在视图未构建或已销毁时调用
+        if (parseBtn == null || downloadBtn == null || pauseBtn == null || cancelBtn == null) return;
+        if (destroyed || isFinishing() || isDestroyed()) return;
         boolean unfinished = hasUnfinished();
         boolean failed = hasFailed();
         parseBtn.setEnabled(!downloading);
@@ -2622,6 +2638,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             }
         }
+        if (destroyed) return;   // BUG-088：界面销毁后不再排队 UI 日志刷新
         ui.post(new Runnable() {
             @Override public void run() {
                 if (destroyed || logText == null) return;
@@ -2672,7 +2689,9 @@ public class MainActivity extends Activity {
             sb.append("--- 日志开始 ---\n");
             synchronized (logLock) {
                 if (logFile().exists() && logFile().length() > 0) {
-                    BufferedReader r = new BufferedReader(new FileReader(logFile()));
+                    // BUG-085：日志按 UTF-8 写，导出时用平台默认编码读会乱码
+                    BufferedReader r = new BufferedReader(new java.io.InputStreamReader(
+                            new FileInputStream(logFile()), "UTF-8"));
                     String line;
                     StringBuilder all = new StringBuilder();
                     while ((line = r.readLine()) != null) all.append(line).append('\n');
@@ -2694,12 +2713,17 @@ public class MainActivity extends Activity {
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("text/plain");
             send.putExtra(Intent.EXTRA_SUBJECT, "闪载问题反馈日志");
-            send.putExtra(Intent.EXTRA_TEXT, report);
+            // BUG-031：binder 事务上限约 1MB，20 万字符日志直接塞 EXTRA_TEXT 会抛
+            // TransactionTooLargeException；改为摘要 + 已落盘文件提示，完整日志从下载目录取
+            String brief = report.length() > 8000 ? report.substring(0, 8000)
+                    + "\n…（完整日志已保存到下载目录：" + name + "）" : report;
+            send.putExtra(Intent.EXTRA_TEXT, brief);
             startActivity(Intent.createChooser(send, "分享日志给闪载开发者"));
             if (saved) toast("已保存到下载目录并打开分享");
         } catch (Exception e) {
             logThrowable("导出日志失败", e);
-            toast("导出日志失败: " + e.getMessage());
+            // BUG-095：异常信息可能为 null，直接拼接会显示 "null" 且丢失原因
+            toast("导出日志失败: " + rootMsg(e));
         }
     }
 
@@ -2713,8 +2737,18 @@ public class MainActivity extends Activity {
                 values.put(MediaStore.Downloads.IS_PENDING, 1);
                 Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (uri == null) return false;
-                OutputStream out = getContentResolver().openOutputStream(uri);
-                out.write(data);
+                OutputStream out = null;
+                try {
+                    out = getContentResolver().openOutputStream(uri);
+                    if (out == null) throw new IOException("无法打开下载目录输出流");
+                    out.write(data);
+                    out.flush();
+                } catch (Exception we) {
+                    try { if (out != null) out.close(); } catch (Exception ignored) {}
+                    // BUG-032：写入失败必须删除 IS_PENDING=1 条目，否则留下永远不可见的垃圾文件
+                    try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
+                    throw we;
+                }
                 out.close();
                 values.clear();
                 values.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -2736,7 +2770,10 @@ public class MainActivity extends Activity {
 
     private void setStatus(final String s) {
         ui.post(new Runnable() {
-            @Override public void run() { statusText.setText(s); }
+            @Override public void run() {
+                if (destroyed || isFinishing() || isDestroyed() || statusText == null) return;
+                statusText.setText(s);
+            }
         });
     }
 
@@ -2789,7 +2826,7 @@ public class MainActivity extends Activity {
 
         // 纯 URL：清理尾部标点后保持直接填入
         String cleaned = cleanUrl(t);
-        if ((cleaned.startsWith("http://") || cleaned.startsWith("https://"))
+        if (isAllowedScheme(cleaned)
                 && cleaned.length() < 2000 && !cleaned.matches(".*\\s.*")) {
             lastClipboardHandled = t;
             urlInput.setText(cleaned);
@@ -2887,7 +2924,7 @@ public class MainActivity extends Activity {
         List<String> links = extractClipboardLinks(text);
         if (links.isEmpty()) {
             String one = cleanUrl(text);
-            if (one.startsWith("http://") || one.startsWith("https://")) {
+            if (isAllowedScheme(one)) {
                 urlInput.setText(one);
                 autoFilledInput = null;
                 toast("已粘贴");
@@ -2914,7 +2951,9 @@ public class MainActivity extends Activity {
         historyList.removeAllViews();
         List<String> lines = new ArrayList<>();
         try {
-            BufferedReader r = new BufferedReader(new FileReader(historyFile()));
+            // BUG-084：addHistory 按 UTF-8 写，loadHistory 用平台默认编码读，中文文件名乱码
+            BufferedReader r = new BufferedReader(new java.io.InputStreamReader(
+                    new FileInputStream(historyFile()), "UTF-8"));
             String line;
             while ((line = r.readLine()) != null) if (!line.isEmpty()) lines.add(line);
             r.close();
@@ -2961,13 +3000,18 @@ public class MainActivity extends Activity {
     private void addHistory(String name, long size, String url) {
         try {
             FileOutputStream out = new FileOutputStream(historyFile(), true);
-            out.write((name + "\t" + size + "\t" + System.currentTimeMillis() + "\t" + url + "\n")
+            // BUG-083：文件名/URL 含制表符或换行会污染 history.txt 的行结构
+            String safeName = sanitizeSessionField(name), safeUrl = sanitizeSessionField(url);
+            out.write((safeName + "\t" + size + "\t" + System.currentTimeMillis() + "\t" + safeUrl + "\n")
                     .getBytes("UTF-8"));
             out.close();
             trimHistory();   // Issue #15：超过 256KB 只留最近 200 条
         } catch (Exception ignored) {}
         ui.post(new Runnable() {
-            @Override public void run() { loadHistory(); }
+            @Override public void run() {
+                if (destroyed || isFinishing() || isDestroyed()) return;   // BUG-092
+                loadHistory();
+            }
         });
     }
 
@@ -3023,10 +3067,20 @@ public class MainActivity extends Activity {
                     sb.append('\n');
                 }
             }
-            FileOutputStream out = new FileOutputStream(sessionFile());
+            // BUG-006：tmp + fsync + rename 原子替换，避免写中途进程被杀导致全部断点作废
+            File dst = sessionFile();
+            File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
+            FileOutputStream out = new FileOutputStream(tmp);
             out.write(sb.toString().getBytes("UTF-8"));
+            out.flush();
+            out.getFD().sync();
             out.close();
-        } catch (Exception ignored) {}
+            if (dst.exists() && !dst.delete()) throw new IOException("无法清理旧会话文件");
+            if (!tmp.renameTo(dst)) throw new IOException("会话文件原子替换失败");
+        } catch (Exception e) {
+            // BUG-100：会话写盘失败完全静默，断点丢失后用户无从排查
+            appendLog("会话保存失败: " + rootMsg(e));
+        }
     }
 
     private void saveSessionThrottled() {
@@ -3043,11 +3097,13 @@ public class MainActivity extends Activity {
         File f = sessionFile();
         if (!f.exists()) return false;
         try {
-            BufferedReader r = new BufferedReader(new FileReader(f));
+            BufferedReader r = new BufferedReader(new java.io.InputStreamReader(new FileInputStream(f), "UTF-8"));
             String header = r.readLine();
             if (header == null) { r.close(); return false; }
             String[] h = header.split("\t");
-            sessionThreads = Integer.parseInt(h[0]);
+            // BUG-008：头部单字段损坏不应让全部断点作废
+            try { sessionThreads = Math.max(1, Math.min(64, Integer.parseInt(h[0]))); }
+            catch (Exception ignored) { sessionThreads = 8; }
             sessionMirrorOn = h.length > 1 && "1".equals(h[1]);
             sessionMirrorPrefix = h.length > 2 ? h[2] : "";
             sessionLimit = h.length > 3 ? Long.parseLong(h[3]) : 0;
@@ -3129,11 +3185,24 @@ public class MainActivity extends Activity {
 
     // ---------------- 网络基础 ----------------
 
+    /** BUG-009：统一协议白名单，仅放行 HTTPS 与本机调试白名单，杜绝明文下载与降级重定向 */
+    private static boolean isAllowedScheme(String u) {
+        if (u == null) return false;
+        String l = u.toLowerCase(Locale.ROOT);
+        if (l.startsWith("https://")) return true;
+        try {
+            String host = new URL(u).getHost();
+            return "10.0.2.2".equals(host) || "localhost".equals(host) || "127.0.0.1".equals(host);
+        } catch (Exception e) { return false; }
+    }
+
     private HttpURLConnection open(String urlStr, String range) throws IOException {
         return open(urlStr, range, null);
     }
 
     private HttpURLConnection open(String urlStr, String range, String ifRange) throws IOException {
+        // BUG-010：入口拦截非 HTTPS 链接，给出可理解的失败原因而不是系统层 cleartext 报错
+        if (!isAllowedScheme(urlStr)) throw new IOException("仅支持 HTTPS 链接: " + hostOf(urlStr));
         String cur = urlStr;
         for (int i = 0; i < 8; i++) {
             URL url = new URL(cur);
@@ -3151,6 +3220,8 @@ public class MainActivity extends Activity {
                 c.disconnect();
                 if (loc == null) throw new IOException("重定向缺少 Location");
                 cur = new URL(new URL(cur), loc).toString();
+                // BUG-011：重定向不得降级到明文 HTTP
+                if (!isAllowedScheme(cur)) throw new IOException("重定向目标不是 HTTPS: " + hostOf(cur));
                 continue;
             }
             return c;
@@ -3172,7 +3243,10 @@ public class MainActivity extends Activity {
                 while ((n = in.read(buf)) > 0) {
                     bos.write(buf, 0, n);
                     total += n;
-                    if (total > 4 * 1024 * 1024) break;
+                    if (total > 4 * 1024 * 1024) {
+                        appendLog("页面内容超过 4MB，已截断解析（可能漏掉部分链接）");   // BUG-091
+                        break;
+                    }
                 }
                 return bos.toString("UTF-8");
             } finally {
@@ -3188,7 +3262,11 @@ public class MainActivity extends Activity {
     private static long contentLength(HttpURLConnection c) {
         String v = c.getHeaderField("Content-Length");
         if (v == null) return -1;
-        try { return Long.parseLong(v.trim()); } catch (NumberFormatException e) { return -1; }
+        try {
+            long n = Long.parseLong(v.trim());
+            // BUG-016：负 Content-Length 是非法响应，按未知长度处理
+            return n < 0 ? -1 : n;
+        } catch (NumberFormatException e) { return -1; }
     }
 
     private static boolean looksLikeFile(String url) {
@@ -3318,20 +3396,20 @@ public class MainActivity extends Activity {
                     String u = extractUrl(l);
                     if (u != null) l = u;
                 }
-                if (l.isEmpty() || (!l.startsWith("http://") && !l.startsWith("https://"))) continue;
+                if (l.isEmpty() || !isAllowedScheme(l)) continue;
                 if (sb.length() > 0) sb.append('\n');
                 sb.append(l);
             }
             cleanedInput = sb.toString();
         }
-        if (!cleanedInput.startsWith("http://") && !cleanedInput.startsWith("https://")) {
+        if (!isAllowedScheme(cleanedInput)) {
             String u = extractUrl(cleanedInput);
             if (u != null) cleanedInput = u;
         }
         final String input = cleanedInput;
         if (input.isEmpty()) { toast("请先输入链接"); return; }
-        if (!input.startsWith("http://") && !input.startsWith("https://")) {
-            toast("链接需以 http:// 或 https:// 开头"); return;
+        if (!isAllowedScheme(input)) {
+            toast("链接需以 https:// 开头（仅支持 HTTPS）"); return;
         }
         candidates.clear();
         checkBoxes.clear();
@@ -3348,7 +3426,7 @@ public class MainActivity extends Activity {
                     if (lines.length > 1) {
                         for (String line : lines) {
                             String l = line.trim();
-                            if (l.startsWith("http://") || l.startsWith("https://")) {
+                            if (isAllowedScheme(l)) {
                                 addCandidate(found, l, null);
                             }
                         }
@@ -3393,6 +3471,7 @@ public class MainActivity extends Activity {
                     final List<Candidate> foundList = new ArrayList<>(found.values());
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            if (destroyed || isFinishing() || isDestroyed()) return;   // BUG-074
                             candidates.clear();
                             candidates.addAll(foundList);
                             showCandidates();
@@ -3406,7 +3485,10 @@ public class MainActivity extends Activity {
                     toast("解析失败: " + e.getMessage());
                 } finally {
                     ui.post(new Runnable() {
-                        @Override public void run() { parseBtn.setEnabled(true); }
+                        @Override public void run() {
+                            if (destroyed || isFinishing() || isDestroyed() || parseBtn == null) return;   // BUG-075
+                            parseBtn.setEnabled(true);
+                        }
                     });
                 }
             }
@@ -3442,7 +3524,8 @@ public class MainActivity extends Activity {
             if (raw.isEmpty() || raw.startsWith("#") || lower(raw).startsWith("javascript:")
                     || lower(raw).startsWith("data:")) continue;
             String abs = absUrl(base, raw);
-            if (!abs.startsWith("http")) continue;
+            // BUG-013：startsWith("http") 会放行 httpanything 之类畸形串，且明文链接不该成为候选
+            if (!abs.startsWith("https://")) continue;
             String l = lower(abs);
             boolean isFile = looksLikeFile(abs)
                     || l.contains("/releases/download/")
@@ -3542,6 +3625,8 @@ public class MainActivity extends Activity {
     private String applyMirror(String url, boolean enabled, String prefix) {
         if (!enabled || prefix == null || prefix.trim().isEmpty()) return url;
         String p = prefix.trim();
+        // BUG-012：自定义镜像前缀必须是 HTTPS，否则会把下载请求发往明文代理
+        if (!p.toLowerCase(Locale.ROOT).startsWith("https://")) return url;
         if (isGithubAsset(url)) {
             return p + (p.endsWith("/") ? "" : "/") + url;
         }
@@ -3561,7 +3646,8 @@ public class MainActivity extends Activity {
 
     /** 提取镜像前缀 host 用于日志展示 */
     private static String hostOf(String url) {
-        try { return new URL(url).getHost(); } catch (Exception e) { return url; }
+        // BUG-090：解析失败时不要把含签名参数的完整 URL 写进运行日志
+        try { return new URL(url).getHost(); } catch (Exception e) { return "未知地址"; }
     }
 
     /**
@@ -3635,7 +3721,7 @@ public class MainActivity extends Activity {
                 Future<Long> f = futures.get(i);
                 if (f == null) continue;
                 long remain = deadline - System.currentTimeMillis();
-                if (remain <= 0) { f.cancel(true); continue; }
+                if (remain <= 0) { f.cancel(true); mirrorSpeedCache.put(mirrorUrls.get(i), -2L); continue; }
                 try {
                     long sp = f.get(remain, TimeUnit.MILLISECONDS);
                     String m = mirrorUrls.get(i);
@@ -3713,6 +3799,14 @@ public class MainActivity extends Activity {
     private boolean isWifi() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            // BUG-099：API 23+ 用废弃的 NetworkInfo 判网络类型，VPN/双网叠加下会误判；且 cm 为 null 时原本 NPE
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network n = cm.getActiveNetwork();
+                if (n == null) return false;
+                android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                return nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+            }
             NetworkInfo ni = cm.getActiveNetworkInfo();
             return ni != null && ni.isConnected() && ni.getType() == ConnectivityManager.TYPE_WIFI;
         } catch (Exception e) {
@@ -3743,7 +3837,7 @@ public class MainActivity extends Activity {
             String input = urlInput.getText().toString().trim();
             // P2-5：多行输入只取第一行合法 URL，避免换行符写入 session 破坏断点
             String first = input.split("\\R", 2)[0].trim();
-            if (first.startsWith("http")) {
+            if (isAllowedScheme(first)) {
                 selected.add(new Candidate(first, nameFromUrl(first), -1));
             } else {
                 toast("请先解析并勾选要下载的文件"); return;
@@ -3843,7 +3937,7 @@ public class MainActivity extends Activity {
                 t.status = 0;
                 if (!t.rangeOk) t.resetPos();   // P2-4：支持 Range 的保留分块进度，交给 alignChunkFiles 校验
             }
-            if (!t.rangeOk && t.status == 0) t.pos[0] = 0; // 不支持 Range 的只能重下
+                        if (!t.rangeOk && t.status == 0) t.setPos(0, 0);   // BUG-068：不支持 Range 的只能重下，改同步写
         }
         appendLog("继续下载");
         saveSession();
@@ -3954,7 +4048,10 @@ public class MainActivity extends Activity {
                 if (totalBytes > 0) {
                     progressBar.setProgress((int) Math.min(1000, d * 1000 / totalBytes));
                 }
-                DownloadService.update(MainActivity.this, s,
+                // BUG-070：旧 Activity 的 ticker 持有 Activity Context 传给服务通知，
+                // 后台下载保活期间会连带持有整个窗口；通知更新只需 Application Context
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                DownloadService.update(getApplicationContext(), s,
                         totalBytes > 0 ? (int) Math.min(1000, d * 1000 / totalBytes) : 0,
                         totalBytes > 0 ? 1000 : 0, true);
                 ui.postDelayed(this, 500);
@@ -4018,7 +4115,7 @@ public class MainActivity extends Activity {
                     clearSession();
                 } else if (wasPaused) {
                     for (Task t : tasks) {
-                        if (!t.rangeOk && t.status == 0) t.pos[0] = 0;
+                        if (!t.rangeOk && t.status == 0) t.setPos(0, 0);   // BUG-067
                     }
                     saveSession();
                 } else if (!hasUnfinished()) {
@@ -4027,10 +4124,12 @@ public class MainActivity extends Activity {
                 } else {
                     saveSession();
                 }
-                DownloadService.stop(MainActivity.this);
+                DownloadService.stop(getApplicationContext());   // BUG-072：停止服务不需要 Activity Context
 
                 ui.post(new Runnable() {
                     @Override public void run() {
+                        // BUG-073：完成回调可能落在已销毁的 Activity 上并弹 Toast / 调起安装
+                        if (destroyed || isFinishing() || isDestroyed()) return;
                         String msg;
                         if (wasCancelled) {
                             msg = "已取消";
@@ -4044,7 +4143,7 @@ public class MainActivity extends Activity {
                             if (ffail == 0 && totalBytes > 0) progressBar.setProgress(1000);
                             if (ffail == 0) { progressPct.setText("100%"); applyPercentGradient(); }
                             if (ffail == 0) {
-                                DownloadService.update(MainActivity.this, "下载完成：" + fok + " 个文件", 0, 0, false);
+                                DownloadService.update(getApplicationContext(), "下载完成：" + fok + " 个文件", 0, 0, false);   // BUG-071
                             }
                         }
                         statusText.setText(msg);
@@ -4126,6 +4225,8 @@ public class MainActivity extends Activity {
         if (i > 0 && !u.startsWith("https://github.com/") && !u.startsWith("http://github.com/")) {
             return "https://" + u.substring(i);
         }
+        // BUG-020：明文 github.com 地址统一升级为 HTTPS
+        if (u.startsWith("http://github.com/")) return "https://" + u.substring("http://".length());
         return u;
     }
 
@@ -4222,6 +4323,8 @@ public class MainActivity extends Activity {
                 c.disconnect();
                 if (loc == null) throw new IOException("重定向缺少 Location");
                 cur = new URL(new URL(cur), loc).toString();
+                // BUG-042：GitHub API/HTML 抓取的重定向同样禁止降级到明文
+                if (!isAllowedScheme(cur)) throw new IOException("重定向目标不是 HTTPS: " + hostOf(cur));
                 continue;
             }
             try {
@@ -4305,7 +4408,9 @@ public class MainActivity extends Activity {
         Matcher hm = Pattern.compile("href=\"([^\"]*/releases/download/[^\"]+)\"").matcher(html);
         while (hm.find()) {
             String href = hm.group(1).replace("&amp;", "&");
-            String abs = href.startsWith("http") ? href : "https://github.com" + href;
+            // BUG-021：HTML 里的绝对地址统一规范化，禁止明文资产进入下载队列
+            String abs = href.startsWith("http://") ? "https://" + href.substring(7)
+                    : href.startsWith("https://") ? href : "https://github.com" + href;
             String name = nameFromUrl(abs);
             if (!name.isEmpty()) list.add(new ReleaseAsset(name, abs, -1));
         }
@@ -4398,9 +4503,27 @@ public class MainActivity extends Activity {
     /** 把解析结果应用到任务：真实 URL、真实文件名、大小 */
     private void applyResolvedAsset(Task t, ReleaseLink rl, ReleaseAsset a) {
         boolean renamed = a.name != null && !a.name.isEmpty() && !a.name.equals(t.name);
-        if (renamed) t.name = sanitizeName(a.name);
+        String oldUrl = t.url;
+        boolean urlChanged = a.url != null && !a.url.isEmpty() && !a.url.equals(oldUrl);
+        boolean sizeChanged = a.size > 0 && t.size > 0 && a.size != t.size;
+        if (renamed || urlChanged || sizeChanged) {
+            // BUG-017：换源/改名/变长后必须丢弃旧断点、校验器与临时文件，否则旧内容会被拼进新资产
+            long dl = t.downloaded();
+            if (dl > 0) doneBytes.addAndGet(-dl);
+            if (renamed) deleteTaskTemp(t);
+            deleteChunkFiles(t);
+            t.clearValidators();
+            t.pos = new long[]{0};
+            t.rangeOk = false;
+            if (renamed) t.name = sanitizeName(a.name);
+            long oldSize = t.size;
+            t.size = a.size > 0 ? a.size : -1;
+            if (a.size > 0) totalBytes += (a.size - Math.max(0, oldSize));
+        } else if (a.size > 0 && t.size <= 0) {
+            t.size = a.size;
+            totalBytes += a.size;
+        }
         t.url = a.url;
-        if (a.size > 0 && t.size <= 0) t.size = a.size;
         t.releaseRetryDone = true;
         if (renamed) appendLog("已将 " + rl.requestedName + " 自动匹配为 " + a.name);   // Issue #19：同名不刷日志
     }
@@ -4535,7 +4658,9 @@ public class MainActivity extends Activity {
                 mirrors.add(directUrl);
             }
         }
+        // BUG-018：恢复「主镜像 vs 直连」一致性校验（v3.8 起 infoD 恒 null，整段是死代码）
         SourceInfo infoD = null;
+        if (mirrors.size() > 1 && !mirrorUrl.equals(directUrl)) infoD = probe(directUrl);
         boolean consistent = true;
         if (infoD != null && infoM != null) {
             if (infoM.length > 0 && infoD.length > 0 && infoM.length != infoD.length) {
@@ -4726,7 +4851,7 @@ public class MainActivity extends Activity {
                 // part 文件缺失或被截断：重置进度后正常单流重下
                 if (t.pos[0] > 0) {
                     doneBytes.addAndGet(-t.pos[0]);
-                    t.pos[0] = 0;
+                    t.setPos(0, 0);   // BUG-069：part 缺失/截断后的进度归零改同步写
                 }
                 t.rangeOk = false;
             }
@@ -4767,7 +4892,7 @@ public class MainActivity extends Activity {
                 if (code == 200 && pos > 0) {
                     doneBytes.addAndGet(-pos);
                     pos = 0;
-                    t.pos[0] = 0;
+                    t.setPos(0, 0);   // BUG-066：服务器忽略 Range 时的进度归零同样走同步写
                 }
                 if (code != 200 && code != 206) {
                     checkFatalHttp(code);
@@ -4811,7 +4936,7 @@ public class MainActivity extends Activity {
                         }
                         raf.write(buf, 0, w);
                         pos += w;
-                        t.pos[0] = pos;
+                        t.setPos(0, pos);   // BUG-064：与 saveSession 的 synchronized(t) 读取对称
                         doneBytes.addAndGet(w);
                         throttle.consume(w);
                         saveSessionThrottled();
@@ -4874,6 +4999,7 @@ public class MainActivity extends Activity {
         if (msg == null) return false;
         String m = msg.toLowerCase(Locale.ROOT);
         if (m.contains("网络失败") || m.contains("网络不可达")) return true;
+        if (m.contains("超时") || m.contains("连接失败") || m.contains("网络异常")) return true;   // BUG-082：中文网络错误未归类
         String[] keys = {"timed out", "timeout", "etimedout", "failed to connect", "connect failed",
                 "connect timed out", "connection refused", "connection reset", "unknownhost",
                 "unable to resolve host", "network is unreachable", "no route to host",
@@ -4942,7 +5068,7 @@ public class MainActivity extends Activity {
                             int w = (int) Math.min(n, remain);
                             raf.seek(t.pos[idx] - start);
                             raf.write(buf, 0, w);
-                            t.pos[idx] += w;
+                            t.addPos(idx, w);   // BUG-065：24 个分块线程的进度写入纳入对象锁
                             got += w;
                             doneBytes.addAndGet(w);
                             throttle.consume(w);
@@ -5053,7 +5179,11 @@ public class MainActivity extends Activity {
                     throw new IOException("写入下载目录的字节数不符：期望 " + expectedLen + "，实际 " + written);
                 }
                 if (dst.exists() && !dst.delete()) throw new IOException("无法覆盖同名文件: " + dst.getName());
-                if (!tmpOut.renameTo(dst)) throw new IOException("重命名失败: " + dst.getName());
+                if (!tmpOut.renameTo(dst)) {
+                    // BUG-063：手动下载发布路径同样在重命名失败时残留临时文件
+                    try { tmpOut.delete(); } catch (Exception ignored) {}
+                    throw new IOException("重命名失败: " + dst.getName());
+                }
                 ok = true;
                 lastPublishedUri = null;
                 lastPublishedFile = dst;
@@ -5183,18 +5313,19 @@ public class MainActivity extends Activity {
                 throw new UpdateVerifyException("安装包 versionCode 未高于当前版本（包内 vc" + vc
                         + "，当前 vc" + cur + "）");
             }
-            String certSha = null;
+            Signature[] sigs = null;
             if (Build.VERSION.SDK_INT >= 28) {
-                if (pi.signingInfo != null) {
-                    Signature[] sigs = pi.signingInfo.getApkContentsSigners();
-                    if (sigs != null && sigs.length > 0) certSha = sha256Hex(sigs[0].toByteArray());
-                }
-            } else if (pi.signatures != null && pi.signatures.length > 0) {
-                certSha = sha256Hex(pi.signatures[0].toByteArray());
+                if (pi.signingInfo != null) sigs = pi.signingInfo.getApkContentsSigners();
+            } else {
+                sigs = pi.signatures;
             }
-            if (certSha == null || certSha.isEmpty()) throw new IOException("安装包缺少签名信息");
-            if (!UPDATE_CERT_SHA256.equalsIgnoreCase(certSha)) {
-                throw new UpdateVerifyException("安装包签名证书指纹不匹配: " + certSha);
+            if (sigs == null || sigs.length == 0) throw new IOException("安装包缺少签名信息");
+            // BUG-033：校验全部签名者，而不是只看 sigs[0]
+            for (Signature sg : sigs) {
+                String certSha = sha256Hex(sg.toByteArray());
+                if (!UPDATE_CERT_SHA256.equalsIgnoreCase(certSha)) {
+                    throw new UpdateVerifyException("安装包签名证书指纹不匹配: " + certSha);
+                }
             }
             return vc;
         } finally {
@@ -5293,7 +5424,12 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            String reason = e.getMessage() == null ? e.toString() : e.getMessage();
+                            // BUG-096：检查失败的回调无生命周期守卫，且只用表层异常信息
+                            if (destroyed || isFinishing() || isDestroyed()) {
+                                updateCheckFailed = false; lastCheckFailTime = 0L;
+                                manualCheckActive = false; return;
+                            }
+                            String reason = rootMsg(e);
                             String msg = "检查更新失败：" + reason;
                             setStatus(msg);
                             toast(msg);
@@ -5638,6 +5774,8 @@ public class MainActivity extends Activity {
                     != PackageManager.PERMISSION_GRANTED) {
                 return;   // 未授权通知：回到应用时 onResume 仍会继续安装
             }
+            // BUG-098：连续发现多个新版本时旧「可安装」通知不取消，通知栏堆积误导用户
+            nm.cancel(NOTIFY_UPDATE_READY);
             String chId = "shanzai_update";
             if (Build.VERSION.SDK_INT >= 26) {
                 NotificationChannel ch = new NotificationChannel(chId, "版本更新",
@@ -5748,6 +5886,12 @@ public class MainActivity extends Activity {
                 subscriptions.add(s);
             }
         } catch (Exception e) {
+            // BUG-061：配置损坏时先留一份备份再重置，避免用户自建订阅不可恢复地丢失
+            try {
+                File bak = new File(getFilesDir(), "auto_update_subscriptions.json.bak");
+                copyFileTo(subFile(), bak);
+                appendLog("订阅配置已备份到 " + bak.getName());
+            } catch (Exception ignored) {}
             appendLog("订阅配置读取失败，已重置: " + e.getMessage());
             subscriptions.clear();
             prefs().edit().remove(PREF_PRESET_SEEDED).apply();
@@ -5858,9 +6002,11 @@ public class MainActivity extends Activity {
                     target.delete();
                     if (!tmp.renameTo(target)) throw new IOException("订阅配置重命名失败");
                 }
-            } catch (Exception ignored) {
-                if (out != null) try { out.close(); } catch (Exception e) {}
+            } catch (Exception e) {
+                if (out != null) try { out.close(); } catch (Exception ignored2) {}
                 tmp.delete();
+                // BUG-089：订阅配置写盘失败完全静默，用户看不到配置丢失
+                appendLog("订阅配置保存失败: " + e.getMessage());
             }
         }
     }
@@ -5877,7 +6023,10 @@ public class MainActivity extends Activity {
         }
         saveSubscriptions();
         ui.post(new Runnable() {
-            @Override public void run() { if (!destroyed) rebuildSubscriptions(); }
+            @Override public void run() {
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                rebuildSubscriptions();
+            }
         });
     }
 
@@ -6024,7 +6173,11 @@ public class MainActivity extends Activity {
 
     /** 调度：manual=true 立即跑全部启用订阅；否则按 10 分钟节流。每订阅独立任务，同订阅互斥 */
     private void runSubscriptionChecks(final boolean manual) {
-        if (subPool == null) subPool = Executors.newFixedThreadPool(2);
+        // BUG-052：界面已销毁时不得再新建线程池（onCreate 的 2500ms 延迟任务曾能复活 subPool）
+        if (destroyed || isFinishing() || isDestroyed()) return;
+        synchronized (this) {
+            if (subPool == null || subPool.isShutdown()) subPool = Executors.newFixedThreadPool(2);
+        }
         // P3-7：用单调时钟节流，避免系统时间回拨/前拨影响 10 分钟判定
         long now = android.os.SystemClock.elapsedRealtime();
         if (!manual && now - lastSubCheckTime < 10 * 60 * 1000L) return;
@@ -6061,8 +6214,9 @@ public class MainActivity extends Activity {
             if (p.startsWith("content://")) {
                 InputStream in = getContentResolver().openInputStream(Uri.parse(p));
                 if (in == null) return false;
-                try { in.close(); } catch (Exception ignored) {}
-                return true;
+                // BUG-060：只判断能打开流，0 字节的占位条目也会被当作有效本地文件
+                try { return in.available() > 0 || in.read() >= 0; }
+                finally { try { in.close(); } catch (Exception ignored) {} }
             }
             File f = new File(p);
             return f.exists() && f.length() > 0;
@@ -6077,7 +6231,9 @@ public class MainActivity extends Activity {
     }
 
     /** 当前基线版本是否已经成功下载过（问题2-2：下载结果与版本基线分开判定） */
-    private static boolean subDownloadedCurrent(Subscription s, String tag, String name) {
+    private boolean subDownloadedCurrent(Subscription s, String tag, String name) {
+        // BUG-059：下载结果必须与本地文件一致；换链接/文件消失后不得沿用旧的「已下载」结论
+        if (s.lastLocalPath.isEmpty() && !subLocalFileExists(s)) return false;
         if (s.downloadedTag.isEmpty() && s.downloadedAsset.isEmpty()) return false;
         if (tag != null && !tag.isEmpty()) return tag.equals(s.downloadedTag);
         return name != null && !name.isEmpty() && name.equals(s.downloadedAsset);
@@ -6135,8 +6291,8 @@ public class MainActivity extends Activity {
                 newUrl = a.url;
                 newLen = a.size;
             } else {
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    throw new IOException("链接需以 http:// 或 https:// 开头");
+                if (!isAllowedScheme(url)) {
+                    throw new IOException("链接需以 https:// 开头（仅支持 HTTPS）");
                 }
                 SourceInfo si;
                 try {
@@ -6275,6 +6431,8 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             String msg = rootMsg(e);
             boolean net = isNetworkError(msg);
+            // BUG-047：检查阶段失败原本并未写冷却，文案却声称「已冷却」，队列统计与下次重试时间都不准
+            markSubDownloadFail(s, msg);
             setSubState(s, net ? "网络失败，已冷却" : "检查失败", msg);
             appendLog("订阅[" + s.name + "] 检查失败: " + msg);
             if (manual) toast("[" + s.name + "] 检查失败: " + msg);
@@ -6327,7 +6485,10 @@ public class MainActivity extends Activity {
             }
             s.downloadBusy = true;
         }
-        File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
+        File ext = getExternalFilesDir(null);
+        // BUG-056：外部存储不可用时 getExternalFilesDir 返回 null，new File(null, ...) 直接 NPE
+        if (ext == null) { toast("[" + s.name + "] 外部存储不可用"); return; }
+        File tmp = new File(ext, "sub_" + s.id + ".part");
         String baselineShow = "";
         try {
             String useName = sanitizeName(s.assetName);
@@ -6336,6 +6497,19 @@ public class MainActivity extends Activity {
             long useLen = s.length;
             baselineShow = (useTag.isEmpty() ? "-" : useTag) + " / " + useName
                     + (useLen > 0 ? " (" + human(useLen) + ")" : "");
+            // BUG-057：订阅下载缺磁盘预检，手动下载链路已有 2.2×size 检查
+            if (useLen > 0) {
+                long need = (long) (useLen * 2.2);
+                long free = tmp.getParentFile() == null ? 0 : tmp.getParentFile().getUsableSpace();
+                if (need > 0 && free < need) {
+                    throw new IOException("剩余空间不足：需要约 " + human(need) + "，剩余 " + human(free));
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 29
+                    && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                throw new IOException("缺少存储权限，请在系统设置中授予后重试");
+            }
             if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
             synchronized (s) {   // #3：尝试时间与解除“仅手动”标记成组更新
                 s.lastAttemptTime = System.currentTimeMillis();
@@ -6399,7 +6573,11 @@ public class MainActivity extends Activity {
             boolean isApk = "apk".equals(s.assetType) || lower(useName).endsWith(".apk");
             if (isApk) {
                 // APK 订阅：解析校验包名 + 版本号比已装新（不静默安装，通知点击后走确认安装流程）
-                PackageInfo api = getPackageManager().getPackageArchiveInfo(tmp.getAbsolutePath(), 0);
+                // BUG-058：外部存储路径在部分 ROM 上取不到包信息，复制到内部缓存再解析（与 verifyUpdateApk 一致）
+                File apkProbe = new File(getCacheDir(), "sub_apk_probe_" + System.currentTimeMillis() + ".apk");
+                copyFileTo(tmp, apkProbe);
+                PackageInfo api = getPackageManager().getPackageArchiveInfo(apkProbe.getAbsolutePath(), 0);
+                if (apkProbe.exists()) apkProbe.delete();
                 if (api == null || api.packageName == null || api.packageName.isEmpty()) {
                     throw new IOException("APK 无法解析（PackageInfo 为空），已放弃");
                 }
@@ -6439,7 +6617,14 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             String msg = rootMsg(e);
             boolean net = isNetworkError(msg);
-            markSubDownloadFail(s, msg);
+            // BUG-048：404/410 是确定性失败，不应与网络抖动同档进入 30 分钟冷却后反复重试
+            if (hasFatalHttp(e)) {
+                synchronized (s) { s.lastError = msg; s.lastAttemptTime = System.currentTimeMillis();
+                    s.nextRetryTime = System.currentTimeMillis() + 6L * 60 * 60 * 1000; }
+                saveSubscriptions();
+            } else {
+                markSubDownloadFail(s, msg);
+            }
             String nextStr = fmtClock(s.nextRetryTime);
             setSubState(s, net ? "网络失败，已冷却" : "失败冷却", msg + "；下次重试 " + nextStr);
             appendLog("订阅[" + s.name + "] 下载失败: " + msg
@@ -6449,7 +6634,8 @@ public class MainActivity extends Activity {
         } finally {
             // P1-5：不论成功失败都删除临时文件，避免每订阅滞留一份安装包副本
             if (tmp.exists()) tmp.delete();
-            s.downloadBusy = false;
+            // BUG-055：与读取方 synchronized(s) 对称，保证 downloadBusy 的释放对所有线程可见
+            synchronized (s) { s.downloadBusy = false; }
         }
     }
 
@@ -6464,7 +6650,14 @@ public class MainActivity extends Activity {
             byte[] buf = new byte[65536];
             int n;
             try {
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                // BUG-046：订阅下载完全不受界面销毁控制，也不设体积上限，删除订阅后仍会持续写盘
+                long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    if (destroyed) throw new IOException("订阅下载已取消（界面已销毁）");
+                    total += n;
+                    if (total > 2L * 1024 * 1024 * 1024) throw new IOException("订阅文件超过 2GB 安全上限");
+                    out.write(buf, 0, n);
+                }
             } finally {
                 try { out.close(); } catch (Exception ignored) {}
                 try { in.close(); } catch (Exception ignored) {}
@@ -6527,7 +6720,11 @@ public class MainActivity extends Activity {
             try {
                 out = getContentResolver().openOutputStream(uri);
                 if (out == null) throw new IOException("无法打开下载目录输出流");
-                copyAndCount(tmp, out);
+                // BUG-043：必须复核实际写入字节数，否则截断文件会被当作成功下载并固化基线/通知安装
+                long written = copyAndCount(tmp, out);
+                if (written != tmp.length()) {
+                    throw new IOException("订阅发布写入字节数不符：期望 " + tmp.length() + "，实际 " + written);
+                }
                 try { out.flush(); } catch (Exception ignored) {}
                 out.close();
                 out = null;
@@ -6547,13 +6744,21 @@ public class MainActivity extends Activity {
         File tmpOut = new File(d, name + ".tmp");
         FileOutputStream out = new FileOutputStream(tmpOut);
         try {
-            copyAndCount(tmp, out);
+            // BUG-044：API<29 路径同样要复核写入长度，在 renameTo 之前拦截截断文件
+            long written = copyAndCount(tmp, out);
+            if (written != tmp.length()) {
+                throw new IOException("订阅发布写入字节数不符：期望 " + tmp.length() + "，实际 " + written);
+            }
             try { out.getFD().sync(); } catch (Exception ignored) {}
         } finally {
             try { out.close(); } catch (Exception ignored) {}
         }
         if (dst.exists() && !dst.delete()) throw new IOException("无法覆盖旧版本: " + dst.getName());
-        if (!tmpOut.renameTo(dst)) throw new IOException("重命名失败: " + dst.getName());
+        if (!tmpOut.renameTo(dst)) {
+            // BUG-045：重命名失败时清理临时文件，避免占用双倍空间且下次发布被旧 tmp 干扰
+            try { tmpOut.delete(); } catch (Exception ignored) {}
+            throw new IOException("重命名失败: " + dst.getName());
+        }
         return dst.getAbsolutePath();
     }
 
@@ -6816,6 +7021,11 @@ public class MainActivity extends Activity {
                             .setMessage("确定删除「" + s.name + "」？（已下载的文件不受影响）")
                             .setPositiveButton("删除", new DialogInterface.OnClickListener() {
                                 @Override public void onClick(DialogInterface d, int w) {
+                                    // BUG-054：检查/下载在途时删除订阅，后台任务仍会发布文件并弹「新版本已下载」通知
+                                    if (s.busy || s.downloadBusy) {
+                                        toast("该订阅正在检查或下载中，请稍后再删除");
+                                        return;
+                                    }
                                     subscriptions.remove(s);
                                     saveSubscriptions();
                                     rebuildSubscriptions();
@@ -6918,8 +7128,8 @@ public class MainActivity extends Activity {
                         String name = nameE.getText().toString().trim();
                         String url = urlE.getText().toString().trim();
                         if (name.isEmpty()) { toast("请填写名称"); return; }
-                        if (!url.isEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
-                            toast("链接需以 http:// 或 https:// 开头");
+                        if (!url.isEmpty() && !isAllowedScheme(url)) {
+                            toast("链接需以 https:// 开头（仅支持 HTTPS）");
                             return;
                         }
                         final Subscription s = editing != null ? editing
@@ -6927,7 +7137,7 @@ public class MainActivity extends Activity {
                         final boolean isNew = editing == null;
                         final String oldUrl = s.url == null ? "" : s.url;
                         final String oldRules = s.matchRules == null ? "" : s.matchRules;
-                        if (isNew) subscriptions.add(s);
+                        // BUG-050：先 add 再逐字段赋值，后台 saveSubscriptions 可能序列化到半初始化对象
                         s.name = name;
                         s.url = url;
                         String newRules = rulesE.getText().toString().trim();
@@ -6936,22 +7146,39 @@ public class MainActivity extends Activity {
                             s.assetName = ""; s.assetUrl = ""; s.tag = "";
                             s.etag = ""; s.lastModified = ""; s.length = -1; s.sha256 = "";
                             s.localPath = ""; s.lastDownloadName = ""; s.lastDownloadPath = "";
+                            // BUG-049：编辑换链接/规则后必须一并清空下载结果与冷却字段，
+                            // 否则新目标恰好同名同 tag 会被 subDownloadedCurrent 误判「已是最新」
+                            s.downloadedTag = ""; s.downloadedAsset = "";
+                            s.lastLocalPath = ""; s.lastSha256 = "";
+                            s.lastError = ""; s.lastAttemptTime = 0; s.nextRetryTime = 0;
+                            s.holdTag = ""; s.lastCheck = 0;
                             clearSubPending(s);
                             s.state = url.isEmpty() ? "未配置" : "待检查";
                             s.error = "";
+                            // 清除该订阅旧的「待下载/已下载」通知
+                            try {
+                                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                                if (nm != null) nm.cancel(NOTIFY_SUB_PENDING + (int) (Math.abs(s.id) % 1000));
+                                if (nm != null) nm.cancel(NOTIFY_SUB_DONE + (int) (Math.abs(s.id) % 1000));
+                            } catch (Exception ignored) {}
                         }
                         if (!isNew && !url.equals(oldUrl)) s.presetKey = "";   // 改了链接即退出预置匹配
                         if (!newRules.isEmpty()) s.presetKey = "";              // 用户填写自定义规则则按规则匹配
                         s.wifiOnly = wifiS.isChecked();
                         s.autoDownload = autoS.isChecked();
                         s.matchRules = newRules;
+                        if (isNew) subscriptions.add(s);   // BUG-051：字段就绪后再入列
                         saveSubscriptions();
                         rebuildSubscriptions();
                         appendLog("订阅[" + s.name + "] 已" + (isNew ? "添加" : "更新")
                                 + "（" + (s.url.isEmpty() ? "未配置链接" : "已配置链接") + "）");
                         if (isNew && !s.url.isEmpty()) {
                             s.busy = true;
-                            if (subPool == null) subPool = Executors.newFixedThreadPool(2);
+                            // BUG-062：新建订阅触发的后台检查同样需要生命周期守卫与同步懒创建
+                            if (destroyed || isFinishing() || isDestroyed()) return;
+                            synchronized (MainActivity.this) {
+                                if (subPool == null || subPool.isShutdown()) subPool = Executors.newFixedThreadPool(2);
+                            }
                             subPool.submit(new Runnable() {
                                 @Override public void run() {
                                     try { checkSubscription(s, true); } finally { s.busy = false; }
@@ -7046,6 +7273,8 @@ public class MainActivity extends Activity {
             int dash = v.indexOf('-');
             if (dash <= 0) return;
             long s = Long.parseLong(v.substring(0, dash).trim());
+            // BUG-086：负的区间起点是非法响应，必须拒绝而不是当作合法偏移继续写文件
+            if (s < 0) throw new IOException("服务器返回非法区间起点: " + s);
             if (s != expectedStart) {
                 throw new IOException("服务器返回区间起点不符：请求 " + expectedStart + "，实际 " + s);
             }
@@ -7286,6 +7515,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;   // #2 缓解：先置位，旧实例残留任务不再写订阅配置
+        // BUG-029：清掉 ticker / 延迟任务 / 完成回调，避免已销毁 Activity 被 Handler 持续引用
+        ui.removeCallbacksAndMessages(null);
         super.onDestroy();
         if (!downloading) {
             cancelled = true;

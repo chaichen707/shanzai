@@ -21,7 +21,10 @@ public class DownloadService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannel();
-        startForeground(NOTIFY_ID, build(this, "准备下载…", 0, 0, true));
+        // BUG-093：Android 12+ 后台启动前台服务可能抛 ForegroundServiceStartNotAllowedException，
+        // 未捕获会让整个服务启动崩溃，进而丢失 WakeLock 与进度通知
+        try { startForeground(NOTIFY_ID, build(this, "准备下载…", 0, 0, true)); }
+        catch (Exception ignored) {}
         try {
             if (wakeLock == null) {
                 android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -46,7 +49,8 @@ public class DownloadService extends Service {
     public static void update(Context c, String text, int progress, int max, boolean ongoing) {
         try {
             NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
-            nm.notify(NOTIFY_ID, build(c, text, progress, max, ongoing));
+            // BUG-078：getSystemService 可能返回 null，直接 nm.notify 会 NPE（原本靠外层 catch 静默）
+            if (nm != null) nm.notify(NOTIFY_ID, build(c, text, progress, max, ongoing));
         } catch (Exception ignored) {}
     }
 
@@ -84,11 +88,11 @@ public class DownloadService extends Service {
         super.onDestroy();
         try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
         wakeLock = null;
-        if (Build.VERSION.SDK_INT >= 24) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } else {
-            stopForeground(true);
-        }
+        // BUG-077：部分 ROM 在 stopForeground 时抛异常会让 onDestroy 中断，WakeLock 已释放但状态未收尾
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Exception ignored) {}
     }
 
     @Override

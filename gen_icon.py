@@ -23,7 +23,7 @@ def png(path, size):
             if dx < r and dy < r:
                 if (r - dx) ** 2 + (r - dy) ** 2 > r * r:
                     c = (0, 0, 0, 0)
-            if isinstance(c, tuple) and len(c) == 3:
+            if isinstance(c, tuple) and len(c) == 4 and c[3] > 0:
                 if shaft_top <= y <= shaft_bot and abs(x - cx) <= shaft_w / 2:
                     c = fg
                 elif shaft_bot < y <= head_bot:

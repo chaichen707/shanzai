@@ -2,14 +2,13 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：4.4（versionCode 46）
+- 当前版本：4.5（versionCode 47）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
 ## 功能概览
 
 - **网页/直链解析**：支持 GitHub Release 页、仓库主页、releases / releases/latest / releases/tag 等项目地址（API 优先→HTML 回退，只列真实 Release 资产；无附件才给标注「源码包」的 codeload zip）与普通网页；不把网页 HTML 本身当文件候选；解析不到时明确提示
-- **DeepSeek 分享解析**：从分享内容中自动提取下载直链；单链接直接解析，多链接弹窗勾选
 - **DeepSeek 分享解析**：从分享内容中自动提取下载直链；单链接直接解析，多链接弹窗勾选
 - **剪贴板识别**：打开应用时自动识别纯链接、文本中的多个链接以及 DeepSeek 分享链接
 - **多线程下载**：固定 2MB 分块、每块新开连接，默认 24 并发，分块失败自动换镜像轮转、直连兜底；**自动镜像测速**下载 GitHub 资产时并行测速 11 个国内 gh-proxy 前缀（5 秒上限、64KB 探测），按速度排序，前几名分块轮转使用；**手动镜像加速**自定前缀、优先于自动测速；小文件自动单流
@@ -26,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-4.4-vc46.apk](release/Shanzai-4.4-vc46.apk)（291,815 字节，SHA-256 `3ff2897c23a19412ce8b7d279594e49578b78211bd3b6e6566ef79e4d687a80a`）。
+最新安装包：[release/Shanzai-4.5-vc47.apk](release/Shanzai-4.5-vc47.apk)（291,815 字节，SHA-256 `b5a0eb752ce9a0a4aeb8d21663fddfda27b26f306cd632c13b8e0617357a4917`）。
 
-- 同为 GitHub Release [v4.4-vc46](../../releases/tag/v4.4-vc46) 的附件，可直接下载
+- 同为 GitHub Release [v4.5-vc47](../../releases/tag/v4.5-vc47) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -59,10 +58,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（4.4 / versionCode 46）
+├── app/                            当前源码（4.5 / versionCode 47）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（4.4 / vc46，只留最新版）
+├── release/                        正式安装包（4.5 / vc47，只留最新版）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
@@ -94,6 +93,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 4.5 | 47 | **101 项真实缺陷修复**（见 [修复台账](archive/library-export/闪载-v4.5-vc47-101项缺陷修复台账.md)）：并发集合安全（`mirrorSpeedCache`/`tasks`/`subscriptions` 改并发集合、镜像测速失败缓存）；`session.txt` 原子写 + UTF-8 读 + 头部容错；统一 HTTPS 协议白名单（输入/重定向/镜像前缀/HTML 资产）；下载引擎状态一致性（`applyResolvedAsset` 换源清断点、恢复多源一致性死代码、进度写读锁对称）；生命周期与 Handler 泄漏（`onDestroy` 清回调、ticker/完成回调守卫）；订阅完整性（发布字节数复核、编辑订阅清空全部旧字段、删除订阅竞态、空间/权限预检、404 长冷却）；自动更新验签覆盖全部签名者；`exportLog` 限长防 Binder 溢出；Provider 返回空 Cursor/拒绝越界路径；`build.sh` pipefail + ecj SHA-256 + 验签失败即失败；`gen_icon.py` 箭头绘制恒假修复；服务与 Manifest 健壮性。配色沿用 4.2 未动 |
 | 4.4 | 46 | **修复 P0-1（自动更新续传/重启恢复绕过 APK 校验）**：`saveSession`/`loadSession` 持久化并恢复 `isUpdateAsset`（第 10 列，旧 `session.txt` 兼容）；`doResume`/`retryFailed` 按 `pendingUpdateInstall` + 资产名补设验签标记；`beginUpdateInstall` 所有安装入口统一在后台线程做安装前强制复核（包名/包内 versionCode/签名证书指纹 + GitHub API 摘要 SHA-256，期望摘要存 `update_ready_sha`），复核失败阻止安装并记 `update_bad_asset`、清理 `update_ready`；配色沿用 4.2，未动其他链路 |
 | 4.3 | 45 | **缺陷收尾（资料库待修清单 5 项）**：#1 支持 0 字节文件（`finalizeTask`/`publishToDownloads` 放行服务器声明的 0 字节结果，空响应仍判失败）；#3 订阅字段级并发（字段组成组 `synchronized(s)`、`toJson()` 快照、跨实例静态写锁）；#4 通知权限被拒不再误清 `pendingUpdateInfo`；#5 单流进度已满且 part 完整时短路直接收尾（缺文件/截断才重下）；#2 缓解（Activity 销毁后旧实例不再写订阅配置/日志，跨实例写盘静态加锁）；配色沿用 4.2 未动 |
 | 4.2 | 44 | **亮蓝配色 + 色彩层次**：主蓝整体提亮（BLUE #1E88E5→#4DA3FF、GRAD_B #2F6BFF→#4A8CFF、强调 #35D6FF→#5CB6FF），按压态/开关/速度曲线/状态色同步；新增 6 色分区点缀色板，卡片标题竖条与卡片背景淡晕染按卡片轮转、多分块进度条按分块轮转、底部导航选中态为亮蓝→柔紫淡渐变胶囊；主题背景三项仍保持 #0B0F1A，不动 4.1 黑边根治成果 |

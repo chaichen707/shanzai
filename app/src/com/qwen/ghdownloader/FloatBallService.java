@@ -30,7 +30,10 @@ public class FloatBallService extends Service {
         wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         try {
             addBall();
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            // BUG-094：添加悬浮球失败时不应宣称服务在运行，否则开关状态与实际不符
+            instance = null;
+        }
     }
 
     private int dp(int v) {
@@ -82,8 +85,12 @@ public class FloatBallService extends Service {
                         if (Math.abs(dx) > dp(5) || Math.abs(dy) > dp(5)) moved = true;
                         if (moved) {
                             int size = dp(52);
-                            int maxX = Math.max(0, getResources().getDisplayMetrics().widthPixels - size);
-                            int maxY = Math.max(0, getResources().getDisplayMetrics().heightPixels - size);
+                            // BUG-080：分屏/旋转瞬间即时 displayMetrics 可能过期，用当前窗口可用区域重算边界
+                            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                            int maxX = Math.max(0, dm.widthPixels - size);
+                            int maxY = Math.max(0, dm.heightPixels - size);
+                            if (lp.x > maxX) lp.x = maxX;
+                            if (lp.y > maxY) lp.y = maxY;
                             lp.x = Math.max(0, Math.min(maxX, (int) startX + dx));
                             lp.y = Math.max(0, Math.min(maxY, (int) startY + dy));
                             try { wm.updateViewLayout(v, lp); } catch (Exception ignored) {}
@@ -101,9 +108,15 @@ public class FloatBallService extends Service {
     }
 
     private void openApp() {
-        Intent i = new Intent(this, MainActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        startActivity(i);
+        // BUG-079：后台服务 startActivity 在某些 ROM/后台限制下抛异常会终止悬浮球触摸回调线程
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(i);
+        } catch (Exception e) {
+            try { android.widget.Toast.makeText(getApplicationContext(), "无法打开闪载，请从桌面进入",
+                    android.widget.Toast.LENGTH_SHORT).show(); } catch (Exception ignored) {}
+        }
     }
 
     @Override

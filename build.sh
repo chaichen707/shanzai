@@ -1,7 +1,7 @@
 #!/bin/bash
 # 手动构建 APK：aapt2 + ecj(javac) + d8 + zipalign + apksigner（无需 Gradle）
 # 固定签名：项目目录下 shanzai.jks（别名 shanzai），保证每次构建签名一致，可直接覆盖安装。
-set -e
+set -eo pipefail
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8"
 
@@ -68,8 +68,15 @@ mkdir -p "$OUT/gen"
 
 echo "[3/7] 编译 Java（ECJ，兼容 d8）"
 rm -rf "$OUT/classes"; mkdir -p "$OUT/classes"
+# BUG-037：ecj 编译器 JAR 属于构建供应链，必须校验完整性；摘要取自本机已验证的 3.33.0 产物
+ECJ_SHA256="f7686c4960cf70c2ebc5c500a73a8cfc04541b730c18f1c5c21329889b137f45"
 if [ ! -f "$OUT/ecj.jar" ]; then
   curl -sSL -o "$OUT/ecj.jar" https://repo1.maven.org/maven2/org/eclipse/jdt/ecj/3.33.0/ecj-3.33.0.jar
+fi
+ACTUAL_ECJ_SHA=$(sha256sum "$OUT/ecj.jar" | awk '{print $1}')
+if [ "$ACTUAL_ECJ_SHA" != "$ECJ_SHA256" ]; then
+  echo "错误：ecj.jar 摘要校验失败（$ACTUAL_ECJ_SHA），拒绝使用" >&2
+  exit 1
 fi
 java -jar "$OUT/ecj.jar" -source 1.8 -target 1.8 -bootclasspath "$AJAR" \
   -encoding UTF-8 -nowarn -d "$OUT/classes" $(find src "$OUT/gen" -name '*.java')
@@ -98,9 +105,8 @@ SHANZAI_KS_PASS="$KS_PASS" SHANZAI_KEY_PASS="$KEY_PASS" \
   --min-sdk-version 21 \
   --out "$APK_OUT" "$OUT/aligned.apk"
 
-echo "$VERSION_CODE" > "$LAST_FILE"
-
 echo "[7/7] 验证签名并打印证书指纹"
-"$BT/apksigner" verify --verbose --print-certs "$APK_OUT" | grep -E "Verifies|Verified using v1|Verified using v2|Signer #1 certificate DN|Signer #1 certificate SHA-256|Signer #1 certificate SHA-1" || true
+"$BT/apksigner" verify --verbose --print-certs "$APK_OUT" | grep -E "Verifies|Verified using v1|Verified using v2|Signer #1 certificate DN|Signer #1 certificate SHA-256|Signer #1 certificate SHA-1"
+echo "$VERSION_CODE" > "$LAST_FILE"
 ls -la "$APK_OUT"
 echo BUILD_DONE

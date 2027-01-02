@@ -32,7 +32,8 @@ public class UpdateFileProvider extends ContentProvider {
                 return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(rel));
             }
         } catch (Exception ignored) {}
-        return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(file.getName()));
+        // BUG-035：非 Downloads 目录下的文件不得回退映射为 Downloads/<basename>（会指向错误文件）
+        return null;
     }
 
     private File fileFor(Uri uri) {
@@ -64,7 +65,10 @@ public class UpdateFileProvider extends ContentProvider {
     @Override public Cursor query(Uri uri, String[] projection, String selection,
                                   String[] selectionArgs, String sortOrder) {
         File f = fileFor(uri);
-        if (f == null || !f.exists()) return null;
+        // BUG-034：query 应返回空 Cursor 而非 null（部分调用方直接访问返回值会 NPE）
+        if (f == null || !f.exists()) return new MatrixCursor(
+                projection != null && projection.length > 0 ? projection
+                        : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, 0);
         String[] cols = projection != null && projection.length > 0
                 ? projection
                 : new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
