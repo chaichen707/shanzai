@@ -3017,7 +3017,9 @@ public class MainActivity extends Activity {
                     }
                     sb.append('\t').append(t.etag == null ? "" : t.etag)
                             .append('\t').append(t.lastModified == null ? "" : t.lastModified)
-                            .append('\t').append(t.finalUrl == null ? "" : t.finalUrl);
+                            .append('\t').append(t.finalUrl == null ? "" : t.finalUrl)
+                            // P0-1：自动更新包标记必须随断点持久化，否则恢复会话会跳过验签与 SHA-256
+                            .append('\t').append(t.isUpdateAsset ? 1 : 0);
                     sb.append('\n');
                 }
             }
@@ -3067,6 +3069,8 @@ public class MainActivity extends Activity {
                     if (p.length > 6) t.etag = p[6];
                     if (p.length > 7) t.lastModified = p[7];
                     if (p.length > 8) t.finalUrl = p[8];
+                    // P0-1：旧 session.txt 没有第 10 列，默认 false，由 doResume()/retryFailed() 按 pendingUpdateInstall 补设
+                    if (p.length > 9) t.isUpdateAsset = "1".equals(p[9]);
                     if (t.rangeOk && t.size >= MIN_MULTI_SIZE) {
                         long want = (t.size + CHUNK_BYTES - 1) / CHUNK_BYTES;
                         if (want > 200000) want = 200000;
@@ -3808,12 +3812,32 @@ public class MainActivity extends Activity {
         appendLog("已标记暂停：等待当前连接超时后停止（最多约 20 秒）");
     }
 
+    /**
+     * P0-1：会话恢复/失败重试时补回自动更新包验签标记。
+     * 兼容不带该列的旧 session.txt，以及进程重建后实例字段丢失的场景；按资产名匹配，避免误验签普通文件。
+     */
+    private void restoreUpdateVerifyFlag() {
+        if (!pendingUpdateInstall) return;
+        String asset = pendingUpdateAssetName;
+        int active = 0;
+        Task only = null;
+        for (Task t : tasks) {
+            if (t.status == 1 || t.status == 3) continue;
+            active++;
+            only = t;
+            if (!t.isUpdateAsset && asset != null && asset.equals(t.name)) t.isUpdateAsset = true;
+        }
+        // 无可用资产名（如旧会话字段丢失）且会话只有一个任务时，按更新意图兜底
+        if ((asset == null || asset.isEmpty()) && active == 1 && only != null) only.isUpdateAsset = true;
+    }
+
     private void doResume() {
         if (downloading) return;
         if (!hasUnfinished()) { toast("没有可继续的任务"); return; }
         if (wifiCheck.isChecked() && !isWifi()) {
             toast("已勾选仅 WiFi，当前不是 WiFi 网络"); return;
         }
+        restoreUpdateVerifyFlag();
         for (Task t : tasks) {
             if (t.status == 2) {
                 t.status = 0;
@@ -3828,6 +3852,7 @@ public class MainActivity extends Activity {
 
     private void retryFailed() {
         if (downloading) return;
+        restoreUpdateVerifyFlag();   // P0-1：重试同样要恢复验签标记
         for (Task t : tasks) {
             if (t.status == 2) {
                 t.status = 0;
@@ -3849,7 +3874,8 @@ public class MainActivity extends Activity {
         pendingUpdateInfo = null;
         cancelUpdateReadyNotification();
         prefs().edit().remove("update_ready").remove("update_ready_name")
-                .remove("update_ready_uri").remove("update_ready_file").apply();
+                .remove("update_ready_uri").remove("update_ready_file")
+                .remove("update_ready_sha").apply();
         if (!downloading) {
             cleanupParts();
             clearSession();
@@ -4028,6 +4054,7 @@ public class MainActivity extends Activity {
                         if (!wasCancelled && !wasPaused && pendingUpdateInstall) {
                             final String doneTag = pendingUpdateTag;
                             final String doneAsset = pendingUpdateAssetName;
+                            final String readySha = pendingUpdateSha256;   // P0-1：持久化期望摘要供安装前复核
                             pendingUpdateInstall = false;
                             pendingUpdateAssetName = null;
                             pendingUpdateSha256 = null;
@@ -4043,6 +4070,7 @@ public class MainActivity extends Activity {
                                                     lastPublishedUri == null ? "" : lastPublishedUri.toString())
                                             .putString("update_ready_file",
                                                     lastPublishedFile == null ? "" : lastPublishedFile.getAbsolutePath())
+                                            .putString("update_ready_sha", readySha == null ? "" : readySha)
                                             .apply();
                                 } catch (Exception ignored) {}
                                 appendLog("自动更新：新版本下载完成");
@@ -5309,7 +5337,8 @@ public class MainActivity extends Activity {
                 appendLog("自动更新：已下载的更新包已不存在，将重新下载");
                 setStatus("自动更新：重新下载新版本");
                 prefs().edit().remove("update_ready").remove("update_ready_name")
-                        .remove("update_ready_uri").remove("update_ready_file").apply();
+                        .remove("update_ready_uri").remove("update_ready_file")
+                        .remove("update_ready_sha").apply();
             }
             return;
         }
@@ -5451,22 +5480,97 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** 新版本下载完成：先确认可安装未知应用，再调起系统安装器 */
+    /**
+     * P0-1：安装前强制完整性复核，与任务标记 isUpdateAsset 解耦。
+     * 覆盖全部安装入口（下载完成自动安装、进程重启恢复、onResume 续装、权限授予回调）。
+     * 把已发布到下载目录的安装包复制到内部缓存，重新校验包名/versionCode/签名证书指纹，
+     * 并在存在 GitHub API 摘要时比对整包 SHA-256。返回 null 表示通过，否则返回阻止安装的原因。
+     */
+    private String recheckUpdatePackage(Uri uri, File file, String wantSha) {
+        File probe = new File(getCacheDir(), "update_recheck.apk");
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            if (uri != null) {
+                in = getContentResolver().openInputStream(uri);
+                if (in == null) return "无法读取已下载的安装包（下载目录条目不可访问）";
+            } else {
+                if (file == null || !file.exists()) return "已下载的安装包不存在";
+                in = new FileInputStream(file);
+            }
+            out = new FileOutputStream(probe);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.close(); out = null;
+            in.close(); in = null;
+            if (probe.length() <= 0) return "已下载的安装包为空";
+            verifyUpdateApk(probe);   // 包名一致 + 包内 versionCode 更高 + 签名证书指纹匹配
+            if (wantSha != null && !wantSha.isEmpty()) {
+                String got = sha256File(probe);
+                if (!wantSha.equalsIgnoreCase(got)) {
+                    return "安装包 SHA-256 校验失败：期望 " + wantSha + "，实际 " + got;
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return "安装包完整性复核失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+        } finally {
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            try { if (out != null) out.close(); } catch (Exception ignored) {}
+            try { if (probe.exists()) probe.delete(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 新版本下载完成：先复核完整性，再确认可安装未知应用，最后调起系统安装器 */
     private void beginUpdateInstall() {
         cancelUpdateReadyNotification();
-        if (lastPublishedUri == null && lastPublishedFile == null) {
+        final Uri uri = lastPublishedUri;
+        final File file = lastPublishedFile;
+        if (uri == null && file == null) {
             appendLog("自动更新：未找到已下载的安装包");
             toast("新版本已下载，请到下载目录手动安装");
             return;
         }
-        installUri = lastPublishedUri;
-        installFile = lastPublishedFile;
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            appendLog("自动更新：尚未允许安装未知应用，弹出引导");
-            showInstallPermissionDialog();
-            return;
-        }
-        launchInstaller();
+        installUri = uri;
+        installFile = file;
+        final String wantSha = prefs().getString("update_ready_sha", "");
+        final String readyKey = prefs().getString("update_ready", "");
+        appendLog("自动更新：安装前复核安装包完整性…");
+        // 后台线程执行整包复制与解析，避免主线程 ANR（参见巡检报告 P1-3）
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final String err = recheckUpdatePackage(uri, file, wantSha);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (destroyed || isFinishing() || isDestroyed()) return;
+                        if (err != null) {
+                            installUri = null;
+                            installFile = null;
+                            prefs().edit().putString("update_bad_asset", readyKey)
+                                    .remove("update_ready").remove("update_ready_name")
+                                    .remove("update_ready_uri").remove("update_ready_file")
+                                    .remove("update_ready_sha").apply();
+                            cancelUpdateReadyNotification();
+                            pendingUpdateReady = false;
+                            pendingUpdateReadyName = null;
+                            appendLog("自动更新：安装前复核未通过，已阻止安装：" + err);
+                            setStatus("自动更新：安装包校验未通过，已阻止安装");
+                            toast("自动更新：安装包校验未通过，已阻止安装");
+                            return;
+                        }
+                        appendLog("自动更新：安装前复核通过（签名指纹与摘要一致）");
+                        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                            appendLog("自动更新：尚未允许安装未知应用，弹出引导");
+                            showInstallPermissionDialog();
+                            return;
+                        }
+                        launchInstaller();
+                    }
+                });
+            }
+        }, "update-recheck").start();
     }
 
     private void showInstallPermissionDialog() {
