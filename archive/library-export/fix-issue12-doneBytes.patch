@@ -1,0 +1,58 @@
+From 40531235daa5c659e1b6391f244fe36afd789a3f Mon Sep 17 00:00:00 2001
+From: workbuddy-agent <workbuddy-agent@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:05:57 +0800
+Subject: [PATCH] =?UTF-8?q?fix:=20alignChunkFiles/migrateLegacyPart=20?=
+ =?UTF-8?q?=E5=9B=9E=E9=80=80=20pos=20=E5=90=8E=E5=90=8C=E6=AD=A5=E6=89=A3?=
+ =?UTF-8?q?=E5=87=8F=20doneBytes=20(Issue=20#12)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- downloadTaskInner 多分支准备阶段按 downloaded() 前后差值同步 doneBytes，
+  修复进度百分比/速度/ETA 虚高（极端情况超 100%）
+- 远端长度变化分支（size != t.size）resetPos 后同步扣减旧任务份额，同类脱同步
+- 与无 Range 回退（3693）/单流 200 重置（3741）既有扣减逻辑保持一致
+- 验证：aapt2 生成 R.java 后 javac 全量编译通过（无新增告警）
+
+Fixes #12
+---
+ app/src/com/qwen/ghdownloader/MainActivity.java | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index 6cade39..aa54514 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -3589,6 +3589,7 @@ public class MainActivity extends Activity {
+         long size = infoM != null ? infoM.length : -1;
+         boolean rangeOk = infoM != null && infoM.acceptRanges && size > 0 && consistent;
+         if (size > 0 && t.size > 0 && size != t.size) {
++            long stale = t.downloaded();   // Issue #12：须在改 t.size 前取，downloaded() 依赖 start(i)
+             long old = t.size;
+             t.size = size;
+             t.resetPos();
+@@ -3597,6 +3598,7 @@ public class MainActivity extends Activity {
+             t.finalUrl = "";
+             deleteTaskTemp(t);
+             totalBytes += (size - old);
++            if (stale > 0) doneBytes.addAndGet(-stale);   // pos 已归零，同步扣减，避免进度虚高
+         }
+         if (size > 0 && t.size <= 0) {
+             t.size = size;
+@@ -3630,8 +3632,13 @@ public class MainActivity extends Activity {
+ 
+         boolean multi = rangeOk && t.chunks() > 1;
+         if (multi) {
++            // Issue #12：migrateLegacyPart（迁移失败重置全部 pos）与 alignChunkFiles（分块文件
++            // 偏短时回退 pos）会直接改 t.pos[]，这里按前后差值同步扣减 doneBytes，避免进度/速度/ETA 虚高
++            long beforeAlign = t.downloaded();
+             migrateLegacyPart(t);
+             alignChunkFiles(t);
++            long alignDelta = t.downloaded() - beforeAlign;
++            if (alignDelta != 0) doneBytes.addAndGet(alignDelta);
+             List<Integer> todo = new ArrayList<>();
+             for (int i = 0; i < t.chunks(); i++) {
+                 if (t.pos[i] <= t.end(i)) todo.add(i);
+-- 
+2.43.0
+

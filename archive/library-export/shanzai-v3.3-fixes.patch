@@ -1,0 +1,108 @@
+From 83c441a5fb5ad7b35afd6928e2c89528f8f3d44a Mon Sep 17 00:00:00 2001
+From: workbuddy-agent <workbuddy-agent@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:00:15 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20=E5=80=99=E9=80=89=E5=B9=B6=E5=8F=91=20?=
+ =?UTF-8?q?probe=20+=20=E6=8C=89=E6=96=87=E4=BB=B6=E5=90=8D=E5=8E=BB?=
+ =?UTF-8?q?=E9=87=8D=20+=20session=20=E7=89=88=E6=9C=AC=E5=A4=B4=20(Issue?=
+ =?UTF-8?q?=20#6/#7/#8)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+基于 v3.3 (dc81a96) 重新适配：
+- #6：前 20 个候选由串行 probe 改为 4 路并发，减少「解析 → 展示」等待
+- #7：addCandidate 按规范化文件名二次去重，同一文件多镜像形态只保留一个候选
+- #8：session.txt 增加 SHANZAI_SESSION_V2 版本头，旧版（2.8/2.9）无版本头文件仍按 V1 兼容读取
+- 验证：aapt2 + javac + d8 + apksigner 全链路构建通过
+
+Closes #6
+Closes #7
+Closes #8
+---
+ .../com/qwen/ghdownloader/MainActivity.java   | 45 ++++++++++++++++---
+ 1 file changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index 6206684..93043ff 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -2749,9 +2749,14 @@ public class MainActivity extends Activity {
+ 
+     private File sessionFile() { return new File(getFilesDir(), "session.txt"); }
+ 
++    /** Issue #8：session.txt 版本头。带版本号后未来加列可安全扩展；旧版（2.8/2.9）无版本头的
++     *  文件仍按 V1 兼容读取（见 loadSession）。 */
++    private static final String SESSION_HEADER = "SHANZAI_SESSION_V2";
++
+     private synchronized void saveSession() {
+         try {
+             StringBuilder sb = new StringBuilder();
++            sb.append(SESSION_HEADER).append('\n');
+             sb.append(sessionThreads).append('\t').append(sessionMirrorOn ? 1 : 0).append('\t')
+                     .append(sessionMirrorPrefix).append('\t').append(sessionLimit).append('\n');
+             for (Task t : tasks) {
+@@ -2791,6 +2796,10 @@ public class MainActivity extends Activity {
+             BufferedReader r = new BufferedReader(new FileReader(f));
+             String header = r.readLine();
+             if (header == null) { r.close(); return false; }
++            if (SESSION_HEADER.equals(header)) {   // Issue #8：带版本头的新格式，跳到真正的 header 行
++                header = r.readLine();
++                if (header == null) { r.close(); return false; }
++            }
+             String[] h = header.split("\t");
+             sessionThreads = Integer.parseInt(h[0]);
+             sessionMirrorOn = h.length > 1 && "1".equals(h[1]);
+@@ -3082,12 +3091,29 @@ public class MainActivity extends Activity {
+                         addCandidate(found, input, null);
+                         appendLog("未发现文件链接，已把输入链接本身作为候选。");
+                     }
+-                    int probed = 0;
++                    // Issue #6：前 20 个候选由串行 probe 改为 4 路并发，减少「解析 → 展示」等待。
++                    // 每个候选只被一个工作线程写 size，probe 内部已捕获异常返回 null，故无跨线程写冲突。
++                    List<Candidate> toProbe = new ArrayList<>();
+                     for (Candidate c : found.values()) {
+-                        if (probed >= 20) break;
+-                        SourceInfo si = probe(c.url);
+-                        if (si != null && si.length > 0) c.size = si.length;
+-                        probed++;
++                        if (toProbe.size() >= 20) break;
++                        toProbe.add(c);
++                    }
++                    ExecutorService probePool = Executors.newFixedThreadPool(Math.min(4, Math.max(1, toProbe.size())));
++                    try {
++                        List<Future<?>> probeFutures = new ArrayList<>();
++                        for (final Candidate c : toProbe) {
++                            probeFutures.add(probePool.submit(new Runnable() {
++                                @Override public void run() {
++                                    SourceInfo si = probe(c.url);
++                                    if (si != null && si.length > 0) c.size = si.length;
++                                }
++                            }));
++                        }
++                        for (Future<?> f : probeFutures) {
++                            try { f.get(); } catch (Exception ignored) {}
++                        }
++                    } finally {
++                        probePool.shutdown();
+                     }
+                     final List<Candidate> foundList = new ArrayList<>(found.values());
+                     ui.post(new Runnable() {
+@@ -3155,7 +3181,14 @@ public class MainActivity extends Activity {
+     private void addCandidate(LinkedHashMap<String, Candidate> found, String url, String name) {
+         if (found.containsKey(url)) return;
+         if (found.size() >= 300) return;
+-        found.put(url, new Candidate(url, name != null ? name : nameFromUrl(url), -1));
++        String nm = name != null ? name : nameFromUrl(url);
++        nm = sanitizeName(nm);   // 规范化文件名，保证按名去重时口径一致
++        // Issue #7：同一文件会以多种链接形态出现（/releases/download/ 与 expanded_assets、
++        // 镜像变体、codeload 源码包等），仅 URL 不同但文件名相同，按文件名二次去重，保留先出现者
++        for (Candidate c : found.values()) {
++            if (c.name.equals(nm)) return;
++        }
++        found.put(url, new Candidate(url, nm, -1));
+     }
+ 
+     /** 候选行文本：文件名 + 大小 + 扩展名徽标（徽标带底色，一眼分清类型） */
+-- 
+2.43.0
+

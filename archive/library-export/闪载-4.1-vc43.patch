@@ -1,0 +1,779 @@
+diff --git a/app/AndroidManifest.xml b/app/AndroidManifest.xml
+index 2382e72..8ae14f2 100755
+--- a/app/AndroidManifest.xml
++++ b/app/AndroidManifest.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     package="com.qwen.ghdownloader"
+-    android:versionCode="42"
+-    android:versionName="4.0.1">
++    android:versionCode="43"
++    android:versionName="4.1">
+ 
+     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+ 
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index dd7a1ad..f674a6f 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -140,7 +140,12 @@ public class MainActivity extends Activity {
+     private long lastSubCheckTime = 0L;            // onResume 节流：10 分钟内不重复
+     private LinearLayout subListContainer;
+     private TextView subLastDownloadText;
++    private TextView subQueueText;                 // 问题3-3：订阅队列状态汇总（检查中/待下载/下载中/失败冷却/已是最新）
+     private static final int NOTIFY_SUB_DONE = 5;
++    private static final int NOTIFY_SUB_PENDING = 2000;                 // 首次基线大文件「待下载」通知 ID 基址
++    private static final long SUB_RETRY_COOLDOWN_MS = 30 * 60 * 1000L;  // 问题2：下载失败冷却 30 分钟
++    private static final long SUB_MANUAL_DEBOUNCE_MS = 15 * 1000L;      // 问题2：手动重试防抖 15 秒
++    private static final long SUB_FIRST_AUTO_MAX_BYTES = 50L * 1024 * 1024; // 问题3：首次基线自动下载上限 50MB
+ 
+     /** 订阅项：链接 + 基线（tag/资产/ETag/Last-Modified/长度/SHA-256/本地路径）+ 状态 */
+     private static class Subscription {
+@@ -163,10 +168,20 @@ public class MainActivity extends Activity {
+         String presetKey = "";             // 预置订阅标识（maa/okef/dshgo/dsha）；空=用户自建
+         String assetType = "";             // 预置类型：apk / zip / exe；空=按文件名推断
+         String expectedPkg = "";           // APK 预期包名（预置校验用）
+-        // P0-1：发现新版后的待提交基线快照；下载成功（或确认内容相同）后才一次性写回正式基线
++        // P0-1：发现新版后的待提交基线快照（保留兼容；问题2起基线在检查成功时直接持久化）
+         String pendingName = "", pendingUrl = "", pendingTag = "";
+         String pendingEtag = "", pendingLm = "";
+         long pendingLen = -1;
++        // 问题2：版本基线（tag/assetName/assetUrl/length/etag/lastCheck）与下载结果分开记录
++        String downloadedTag = "";         // 最近一次成功下载（或确认一致）的版本 tag
++        String downloadedAsset = "";       // 最近一次成功下载的资产名
++        String lastLocalPath = "";         // 最近一次成功下载的本地路径（content:// 或文件路径）
++        String lastSha256 = "";            // 最近一次成功下载的 SHA-256
++        String lastError = "";             // 最近一次下载失败原因（空 = 无失败）
++        long lastAttemptTime = 0;          // 最近一次下载尝试时间
++        long nextRetryTime = 0;            // 失败冷却截止时间（此前自动检查不重复下载同一版本）
++        String holdTag = "";               // 问题3：首次基线大文件仅手动下载的版本标识（点击下载后清空）
++        volatile boolean downloadBusy = false;  // 问题2-5：同一订阅同版本只允许一个下载任务
+         volatile boolean busy = false;     // 同一订阅同时只跑一个检查/下载
+     }
+ 
+@@ -1557,6 +1572,11 @@ public class MainActivity extends Activity {
+         }
+         upd.addView(dots);
+ 
++        subQueueText = new TextView(this);
++        subQueueText.setTextSize(11);
++        subQueueText.setTextColor(TEXT_SUB);
++        subQueueText.setPadding(0, dp(8), 0, dp(2));
++        upd.addView(subQueueText);
+         subListContainer = new LinearLayout(this);
+         subListContainer.setOrientation(LinearLayout.VERTICAL);
+         subListContainer.setPadding(0, dp(6), 0, 0);
+@@ -3096,36 +3116,47 @@ public class MainActivity extends Activity {
+ 
+     private SourceInfo probe(String urlStr) {
+         try {
+-            HttpURLConnection c = open(urlStr, "bytes=0-0");
+-            try {
+-                int code = c.getResponseCode();
+-                SourceInfo si = new SourceInfo();
+-                try { si.finalUrl = c.getURL().toString(); } catch (Exception ignored) {}
+-                si.etag = headerOrEmpty(c, "ETag");
+-                si.lastModified = headerOrEmpty(c, "Last-Modified");
+-                si.contentType = headerOrEmpty(c, "Content-Type");
+-                if (code == 206) {
+-                    String cr = c.getHeaderField("Content-Range");
+-                    if (cr != null && cr.contains("/")) {
+-                        String tail = cr.substring(cr.lastIndexOf('/') + 1).trim();
+-                        if (!tail.equals("*")) {
+-                            try { si.length = Long.parseLong(tail); } catch (NumberFormatException ignored) {}
+-                        }
++            return probeInternal(urlStr);
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    /**
++     * 问题4：同 probe，但网络异常向上抛出、404/410 明确报“不存在”，
++     * 让订阅检查能区分“网络失败”和“资产不存在”，不再把超时误判成资产没了。
++     */
++    private SourceInfo probeInternal(String urlStr) throws IOException {
++        HttpURLConnection c = open(urlStr, "bytes=0-0");
++        try {
++            int code = c.getResponseCode();
++            SourceInfo si = new SourceInfo();
++            try { si.finalUrl = c.getURL().toString(); } catch (Exception ignored) {}
++            si.etag = headerOrEmpty(c, "ETag");
++            si.lastModified = headerOrEmpty(c, "Last-Modified");
++            si.contentType = headerOrEmpty(c, "Content-Type");
++            if (code == 206) {
++                String cr = c.getHeaderField("Content-Range");
++                if (cr != null && cr.contains("/")) {
++                    String tail = cr.substring(cr.lastIndexOf('/') + 1).trim();
++                    if (!tail.equals("*")) {
++                        try { si.length = Long.parseLong(tail); } catch (NumberFormatException ignored) {}
+                     }
+-                    si.acceptRanges = true;
+-                    return si;
+-                } else if (code == 200) {
+-                    si.length = contentLength(c);
+-                    String ar = c.getHeaderField("Accept-Ranges");
+-                    si.acceptRanges = "bytes".equalsIgnoreCase(ar);
+-                    return si;
+                 }
+-                return null;
+-            } finally {
+-                c.disconnect();
++                si.acceptRanges = true;
++                return si;
++            } else if (code == 200) {
++                si.length = contentLength(c);
++                String ar = c.getHeaderField("Accept-Ranges");
++                si.acceptRanges = "bytes".equalsIgnoreCase(ar);
++                return si;
++            }
++            if (code == 404 || code == 410) {
++                throw new IOException("链接不存在或已失效（HTTP " + code + "）");
+             }
+-        } catch (Exception e) {
+             return null;
++        } finally {
++            c.disconnect();
+         }
+     }
+ 
+@@ -3509,6 +3540,31 @@ public class MainActivity extends Activity {
+         return list.isEmpty() ? null : list.get(0);
+     }
+ 
++    /**
++     * 问题1：订阅下载的候选源列表，复用现有规则：手动镜像（自定前缀优先）> 自动并行测速（最快优先，镜像池 11 个）
++     * 与手动下载完全一致：全部镜像失败后才轮到列表最后的直连。已带镜像前缀的 URL 先剥离，避免重复加前缀；
++     * 规则同样适用于 GitHub Release 资产 URL 以及探测重定向后的 CDN URL（objects/release-assets 等）。
++     */
++    private List<String> buildSubDownloadCandidates(String rawUrl) {
++        List<String> out = new ArrayList<>();
++        if (rawUrl == null) return out;
++        String direct = stripMirrorPrefix(rawUrl.trim());
++        if (direct.isEmpty()) return out;
++        boolean manualOn = prefs().getBoolean("mirror_on", false);
++        String manualPrefix = prefs().getString("mirror_prefix", "");
++        boolean autoOn = prefs().getBoolean("auto_mirror", true);
++        if (manualOn && manualPrefix != null && !manualPrefix.trim().isEmpty()) {
++            String m = applyMirror(direct, true, manualPrefix);
++            if (!m.equals(direct) && !out.contains(m)) out.add(m);
++        } else if (autoOn && isGithubAsset(direct)) {
++            for (String m : pickMirrors(direct)) {
++                if (m != null && !m.isEmpty() && !out.contains(m)) out.add(m);
++            }
++        }
++        if (!out.contains(direct)) out.add(direct);
++        return out;
++    }
++
+     /** 自动线程：分块引擎固定并发 24，小文件单流 */
+     private int pickThreadsByProbe(Task t, String mirrorUrl, String directUrl) {
+         long size = t.size;
+@@ -4642,6 +4698,22 @@ public class MainActivity extends Activity {
+         return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+     }
+ 
++    /** 问题4：失败原因是否属于网络类（超时/连接失败/DNS 等），网络失败不应被归类成资产不存在 */
++    private static boolean isNetworkError(String msg) {
++        if (msg == null) return false;
++        String m = msg.toLowerCase(Locale.ROOT);
++        if (m.contains("网络失败") || m.contains("网络不可达")) return true;
++        String[] keys = {"timed out", "timeout", "etimedout", "failed to connect", "connect failed",
++                "connect timed out", "connection refused", "connection reset", "unknownhost",
++                "unable to resolve host", "network is unreachable", "no route to host",
++                "broken pipe", "sockettimeout", "econnrefused", "econnreset", "ehostunreach",
++                "handshake", "sslhandshake", "failed to host", "connection closed"};
++        for (String k : keys) {
++            if (m.contains(k)) return true;
++        }
++        return false;
++    }
++
+     /** 下载任务 t 的第 idx 块到独立临时文件（file = name.part.idx）。
+      *  服务器忽略 Range 抛 NoRangeException；失败时在镜像列表里轮换，最后才用直连。 */
+     private void downloadRange(Task t, int idx, List<String> mirrorsIn, String directUrl, File file) throws Exception {
+@@ -5409,6 +5481,22 @@ public class MainActivity extends Activity {
+                 s.pendingEtag = o.optString("pendingEtag", "");
+                 s.pendingLm = o.optString("pendingLm", "");
+                 s.pendingLen = o.optLong("pendingLen", -1);
++                s.downloadedTag = o.optString("downloadedTag", "");
++                s.downloadedAsset = o.optString("downloadedAsset", "");
++                s.lastLocalPath = o.optString("lastLocalPath", "");
++                s.lastSha256 = o.optString("lastSha256", "");
++                s.lastError = o.optString("lastError", "");
++                s.lastAttemptTime = o.optLong("lastAttemptTime", 0);
++                s.nextRetryTime = o.optLong("nextRetryTime", 0);
++                s.holdTag = o.optString("holdTag", "");
++                // 旧配置迁移：老版本基线只在下载成功后提交，已有 sha256/localPath 视为该版本已下载
++                if (s.downloadedTag.isEmpty() && s.downloadedAsset.isEmpty()
++                        && !s.sha256.isEmpty() && !s.assetName.isEmpty() && !s.localPath.isEmpty()) {
++                    s.downloadedTag = s.tag;
++                    s.downloadedAsset = s.assetName;
++                    s.lastLocalPath = s.localPath;
++                    s.lastSha256 = s.sha256;
++                }
+                 subscriptions.add(s);
+             }
+         } catch (Exception e) {
+@@ -5535,6 +5623,14 @@ public class MainActivity extends Activity {
+                 o.put("pendingEtag", s.pendingEtag);
+                 o.put("pendingLm", s.pendingLm);
+                 o.put("pendingLen", s.pendingLen);
++                o.put("downloadedTag", s.downloadedTag);
++                o.put("downloadedAsset", s.downloadedAsset);
++                o.put("lastLocalPath", s.lastLocalPath);
++                o.put("lastSha256", s.lastSha256);
++                o.put("lastError", s.lastError);
++                o.put("lastAttemptTime", s.lastAttemptTime);
++                o.put("nextRetryTime", s.nextRetryTime);
++                o.put("holdTag", s.holdTag);
+                 arr.put(o);
+             }
+             out = new FileOutputStream(tmp);
+@@ -5757,6 +5853,44 @@ public class MainActivity extends Activity {
+         }
+     }
+ 
++    /** 版本标识：Release 订阅用 tag，直链订阅用资产名 */
++    private static String subVersionKey(String tag, String name) {
++        return (tag != null && !tag.isEmpty()) ? tag : (name == null ? "" : name);
++    }
++
++    /** 当前基线版本是否已经成功下载过（问题2-2：下载结果与版本基线分开判定） */
++    private static boolean subDownloadedCurrent(Subscription s, String tag, String name) {
++        if (s.downloadedTag.isEmpty() && s.downloadedAsset.isEmpty()) return false;
++        if (tag != null && !tag.isEmpty()) return tag.equals(s.downloadedTag);
++        return name != null && !name.isEmpty() && name.equals(s.downloadedAsset);
++    }
++
++    /** 问题2：下载成功后记录下载结果并清空失败信息/冷却 */
++    private void markSubDownloadOk(Subscription s, String asset, String tag, String sha, String localPath) {
++        s.downloadedTag = tag == null ? "" : tag;
++        s.downloadedAsset = asset == null ? "" : asset;
++        s.lastSha256 = sha == null ? "" : sha;
++        s.lastLocalPath = localPath == null ? "" : localPath;
++        s.lastError = "";
++        s.nextRetryTime = 0;
++        s.holdTag = "";
++        s.sha256 = s.lastSha256;
++        saveSubscriptions();
++    }
++
++    /** 问题2：下载失败后记录 lastError / lastAttemptTime / nextRetryTime（30 分钟冷却） */
++    private void markSubDownloadFail(Subscription s, String msg) {
++        long now = System.currentTimeMillis();
++        s.lastError = msg == null ? "" : msg;
++        s.lastAttemptTime = now;
++        s.nextRetryTime = now + SUB_RETRY_COOLDOWN_MS;
++        saveSubscriptions();
++    }
++
++    private static String fmtClock(long timeMs) {
++        return new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date(timeMs));
++    }
++
+     private void checkSubscription(Subscription s, boolean manual) {
+         try {
+             setSubState(s, "检查中", "");
+@@ -5782,16 +5916,22 @@ public class MainActivity extends Activity {
+                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                     throw new IOException("链接需以 http:// 或 https:// 开头");
+                 }
+-                SourceInfo si = probe(url);
+-                if (si == null) throw new IOException("探测失败（网络不可达或链接无效）");
++                SourceInfo si;
++                try {
++                    si = probeInternal(url);
++                } catch (IOException pe) {
++                    throw new IOException("网络失败（" + rootMsg(pe) + "）");
++                }
++                if (si == null) throw new IOException("探测失败：链接无响应（资产可能不存在或链接无效）");
+                 newUrl = si.finalUrl.isEmpty() ? url : si.finalUrl;
+                 newEtag = si.etag;
+                 newLm = si.lastModified;
+                 newLen = si.length;
+                 newName = nameFromUrl(newUrl);
+             }
+-            appendLog("订阅[" + s.name + "] 检查完成：tag=" + (newTag.isEmpty() ? "-" : newTag)
+-                    + "，资产=" + newName + (newLen > 0 ? " (" + human(newLen) + ")" : "")
++            String baselineShow = (newTag.isEmpty() ? "-" : newTag) + " / " + newName
++                    + (newLen > 0 ? " (" + human(newLen) + ")" : "");
++            appendLog("订阅[" + s.name + "] 检查完成：基线版本 " + baselineShow
+                     + "，URL=" + newUrl + (note.length() > 0 ? "（" + note + "）" : ""));
+ 
+             boolean hasBaseline = s.assetName != null && !s.assetName.isEmpty();
+@@ -5806,50 +5946,114 @@ public class MainActivity extends Activity {
+                         || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
+                         || (newLen > 0 && s.length > 0 && newLen != s.length);
+             }
+-            if (!changed) {
+-                clearSubPending(s);
++            // 问题2-1：检查解析成功后立即持久化版本基线（tag/assetName/assetUrl/size/etag/lastCheckTime）
++            s.lastCheck = System.currentTimeMillis();
++            if (changed) {
++                commitSubBaseline(s, newName, newUrl, newTag, newEtag, newLm, newLen, s.sha256, newLen);
++            } else {
++                saveSubscriptions();
++            }
++
++            boolean downloaded = subDownloadedCurrent(s, newTag, newName);
++            if (!changed && downloaded) {
+                 setSubState(s, "已是最新", "");
+-                appendLog("订阅[" + s.name + "] 无变化，跳过下载（" + newTag + " / " + newName + "）");
++                appendLog("订阅[" + s.name + "] 无变化，已是最新（基线版本 " + baselineShow + "）");
+                 if (manual) toast("[" + s.name + "] 已是最新");
+                 return;
+             }
+-            // 首次无基线时：本地已有对应文件则只记录基线，不重复下载
++
++            // 本地已有对应文件（旧版升级场景）：记录为已下载，不重复下载
+             if (!hasBaseline && subLocalFileExists(s)) {
+-                commitSubBaseline(s, newName, newUrl, newTag, newEtag, newLm, newLen, s.sha256, newLen);
++                markSubDownloadOk(s, newName, newTag, s.sha256, s.localPath);
+                 setSubState(s, "已是最新", "");
+                 appendLog("订阅[" + s.name + "] 首次基线：本地已有对应文件，记录基线不重复下载（"
+                         + newName + " → " + s.localPath + "）");
+                 if (manual) toast("[" + s.name + "] 已是最新");
+                 return;
+             }
+-            // P0-1：发现新版先写待提交快照，下载成功（或确认内容一致）后才提交正式基线
+-            s.pendingName = sanitizeName(newName);
+-            s.pendingUrl = newUrl;
+-            s.pendingTag = newTag;
+-            s.pendingEtag = newEtag;
+-            s.pendingLm = newLm;
+-            s.pendingLen = newLen;
+-            if (hasBaseline) {
+-                appendLog("订阅[" + s.name + "] 发现新版本："
+-                        + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
+-            } else {
+-                appendLog("订阅[" + s.name + "] 首次基线：将下载当前最新版 " + newName
+-                        + (newLen > 0 ? " (" + human(newLen) + ")" : ""));
+-            }
+-            setSubState(s, "发现新版", "");
+-            if (s.wifiOnly && !isWifi()) {
+-                setSubState(s, "发现新版（等待WiFi）", "");
+-                appendLog("订阅[" + s.name + "] 已发现新版，等待 WiFi（仅 WiFi 时下载）");
+-                return;
++
++            // 问题2-3：失败冷却期内自动检查不重复下载同一版本；手动“立即检查/重试”可强制，但防抖
++            long now = System.currentTimeMillis();
++            boolean cooling = s.nextRetryTime > now && !s.lastError.isEmpty();
++            String nextStr = s.nextRetryTime > 0 ? fmtClock(s.nextRetryTime) : "-";
++            if (cooling) {
++                if (manual) {
++                    long since = now - s.lastAttemptTime;
++                    if (s.lastAttemptTime > 0 && since >= 0 && since < SUB_MANUAL_DEBOUNCE_MS) {
++                        setSubState(s, "失败冷却", s.lastError + "；下次重试 " + nextStr);
++                        appendLog("订阅[" + s.name + "] 手动重试过于频繁（" + (since / 1000)
++                                + " 秒前刚失败），已忽略；下次重试 " + nextStr);
++                        toast("[" + s.name + "] 操作过于频繁，请稍后再试");
++                        return;
++                    }
++                    appendLog("订阅[" + s.name + "] 手动重试：忽略冷却（上次失败：" + s.lastError + "）");
++                } else {
++                    setSubState(s, "失败冷却", s.lastError + "；下次重试 " + nextStr);
++                    appendLog("订阅[" + s.name + "] 版本 " + baselineShow + " 下载失败冷却中（" + s.lastError
++                            + "），跳过自动下载，下次重试 " + nextStr);
++                    return;
++                }
+             }
+-            if (!s.autoDownload && hasBaseline) {
+-                appendLog("订阅[" + s.name + "] 未开启自动下载，保持发现新版状态");
+-                return;
++
++            String vKey = subVersionKey(newTag, newName);
++            if (!hasBaseline) {
++                // 问题3：首次预置订阅默认不自动下载超大文件；仅 WiFi + 单文件 <= 50MB 才自动（队列最多 2 并发）
++                appendLog("订阅[" + s.name + "] 首次基线：已记录基线版本 " + baselineShow + "，评估是否自动下载");
++                if (newLen <= 0 || newLen > SUB_FIRST_AUTO_MAX_BYTES) {
++                    // 问题3-1：超大/大小未知 → 只标记待下载并通知用户点击，不自动跑流量
++                    s.holdTag = vKey;
++                    saveSubscriptions();
++                    String reason = newLen > 0
++                            ? ("首次自动下载仅限 " + human(SUB_FIRST_AUTO_MAX_BYTES) + " 以内，当前 "
++                               + human(newLen) + "，请点击下载")
++                            : "文件大小未知，请点击下载";
++                    setSubState(s, "待下载", reason);
++                    notifySubPending(s, newName, newLen);
++                    appendLog("订阅[" + s.name + "] 首次基线文件较大（" + (newLen > 0 ? human(newLen) : "大小未知")
++                            + "），不自动下载，已标记待下载并通知点击下载");
++                    return;
++                }
++                if (!s.autoDownload) {
++                    setSubState(s, "待下载", "未开启自动下载，点击下载");
++                    appendLog("订阅[" + s.name + "] 未开启自动下载，保持待下载状态");
++                    return;
++                }
++                if (!isWifi()) {
++                    setSubState(s, "待下载", "等待 WiFi 自动下载");
++                    appendLog("订阅[" + s.name + "] 首次自动下载仅在 WiFi 下执行，当前非 WiFi，已标记待下载");
++                    return;
++                }
++                appendLog("订阅[" + s.name + "] 首次基线自动下载：WiFi + 体积 " + human(newLen)
++                        + " ≤ " + human(SUB_FIRST_AUTO_MAX_BYTES) + "，进入下载队列");
++            } else {
++                if (changed) {
++                    appendLog("订阅[" + s.name + "] 发现新版本："
++                            + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
++                } else {
++                    appendLog("订阅[" + s.name + "] 同版本待下载（尚未完成），继续评估下载条件（" + baselineShow + "）");
++                }
++                setSubState(s, "待下载", "");
++                // 问题3：首次基线标记为“仅手动下载”的大文件，后续自动检查也不擅自下载，等用户点下载
++                if (!s.holdTag.isEmpty() && s.holdTag.equals(vKey)) {
++                    setSubState(s, "待下载", "大文件需手动确认，请点击下载");
++                    appendLog("订阅[" + s.name + "] " + baselineShow + " 待用户点击下载（首次大文件不自动下载）");
++                    return;
++                }
++                if (s.wifiOnly && !isWifi()) {
++                    setSubState(s, "待下载", "等待 WiFi");
++                    appendLog("订阅[" + s.name + "] 已发现新版，等待 WiFi（仅 WiFi 时下载）");
++                    return;
++                }
++                if (!s.autoDownload) {
++                    appendLog("订阅[" + s.name + "] 未开启自动下载，保持待下载状态");
++                    return;
++                }
+             }
+             downloadSubscription(s, manual);
+         } catch (Exception e) {
+             String msg = rootMsg(e);
+-            setSubState(s, "失败", msg);
++            boolean net = isNetworkError(msg);
++            setSubState(s, net ? "网络失败，已冷却" : "检查失败", msg);
+             appendLog("订阅[" + s.name + "] 检查失败: " + msg);
+             if (manual) toast("[" + s.name + "] 检查失败: " + msg);
+         }
+@@ -5874,54 +6078,81 @@ public class MainActivity extends Activity {
+         saveSubscriptions();
+     }
+ 
+-    /** 订阅下载：独立临时文件 + 单流重试 3 次（首试镜像，重试直连）→ SHA 对比 → 发布到 Download/ShanzaiAutoUpdate/ */
++    /**
++     * 订阅下载（问题1/2/3）：
++     *  - 下载源：复用镜像池（手动镜像 > 自动测速最快镜像 > 直连兜底），不再裸连 GitHub；
++     *  - 失败：写 lastError + 30 分钟冷却，冷却期内自动检查不重复下载；
++     *  - 互斥：同一订阅同版本只允许一个下载任务（downloadBusy）+ 手动重试防抖。
++     */
+     private void downloadSubscription(Subscription s, boolean manual) {
++        long now = System.currentTimeMillis();
++        // 手动重试防抖：同一订阅 15 秒内重复点击忽略（问题2-3）
++        if (manual && !s.lastError.isEmpty() && s.lastAttemptTime > 0) {
++            long since = now - s.lastAttemptTime;
++            if (since >= 0 && since < SUB_MANUAL_DEBOUNCE_MS) {
++                appendLog("订阅[" + s.name + "] 手动重试过于频繁（" + (since / 1000) + " 秒前刚失败），已忽略");
++                toast("[" + s.name + "] 操作过于频繁，请稍后再试");
++                return;
++            }
++        }
++        // 问题2-5：同一订阅同版本只允许一个下载任务
++        synchronized (s) {
++            if (s.downloadBusy) {
++                appendLog("订阅[" + s.name + "] 已有下载任务进行中，跳过重复下载");
++                return;
++            }
++            s.downloadBusy = true;
++        }
+         File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
++        String baselineShow = "";
+         try {
+-            boolean hasPending = !s.pendingName.isEmpty() || !s.pendingUrl.isEmpty();
+-            String useName = hasPending ? s.pendingName : sanitizeName(s.assetName);
+-            String useUrl = hasPending
+-                    ? (s.pendingUrl.isEmpty() ? s.url.trim() : s.pendingUrl)
+-                    : (s.assetUrl.isEmpty() ? s.url.trim() : s.assetUrl);
+-            String useTag = hasPending ? s.pendingTag : s.tag;
+-            String useEtag = hasPending ? s.pendingEtag : s.etag;
+-            String useLm = hasPending ? s.pendingLm : s.lastModified;
+-            long useLen = hasPending ? s.pendingLen : s.length;
++            String useName = sanitizeName(s.assetName);
++            String useUrl = s.assetUrl.isEmpty() ? s.url.trim() : s.assetUrl;
++            String useTag = s.tag == null ? "" : s.tag.trim();
++            long useLen = s.length;
++            baselineShow = (useTag.isEmpty() ? "-" : useTag) + " / " + useName
++                    + (useLen > 0 ? " (" + human(useLen) + ")" : "");
+             if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
++            s.lastAttemptTime = System.currentTimeMillis();
++            if (!s.holdTag.isEmpty()) s.holdTag = "";   // 用户主动点击下载后解除“仅手动”
+             setSubState(s, "下载中", "");
+-            appendLog("订阅[" + s.name + "] 开始下载: " + useUrl + "（资产 " + useName + "）");
+-            String mirrorUrl = applyMirror(useUrl, sessionMirrorOn, sessionMirrorPrefix);
++            appendLog("订阅[" + s.name + "] 开始下载：" + useName
++                    + (useLen > 0 ? " (" + human(useLen) + ")" : "") + "，当前基线版本 " + baselineShow);
++
++            // 问题1：镜像测速/镜像池/回退（手动镜像 > 自动测速最快 > 直连），不再裸连 GitHub
++            String directUrl = stripMirrorPrefix(useUrl);
++            List<String> candidates = buildSubDownloadCandidates(directUrl);
++            if (candidates.isEmpty()) throw new IOException("订阅下载地址为空");
++            StringBuilder candDesc = new StringBuilder();
++            for (String c : candidates) {
++                if (candDesc.length() > 0) candDesc.append(" > ");
++                candDesc.append(c.equals(directUrl) ? "直连" : hostOf(c));
++            }
++            appendLog("订阅[" + s.name + "] 下载源候选：" + candDesc);
++
+             IOException last = null;
+-            boolean ok = false;
+-            for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+-                String use = attempt == 0 ? mirrorUrl : useUrl;
++            String usedUrl = "";
++            for (int i = 0; i < candidates.size(); i++) {
++                String use = candidates.get(i);
++                boolean isDirect = use.equals(directUrl);
+                 try {
+-                    HttpURLConnection conn = open(use, null, null);
+-                    try {
+-                        int code = conn.getResponseCode();
+-                        if (code != 200) { checkFatalHttp(code); throw new IOException("HTTP " + code); }
+-                        InputStream in = conn.getInputStream();
+-                        FileOutputStream out = new FileOutputStream(tmp);
+-                        byte[] buf = new byte[65536];
+-                        int n;
+-                        try {
+-                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+-                        } finally {
+-                            try { out.close(); } catch (Exception ignored) {}
+-                            try { in.close(); } catch (Exception ignored) {}
+-                        }
+-                        ok = true;
+-                    } finally {
+-                        conn.disconnect();
+-                    }
+-                } catch (FatalHttpException e) {
+-                    throw e;
+-                } catch (IOException e) {
+-                    last = e;
+-                    appendLog("订阅[" + s.name + "] 下载失败(" + (attempt + 1) + "/2): " + rootMsg(e));
++                    downloadUrlToFile(use, tmp);
++                    usedUrl = use;
++                    break;
++                } catch (FatalHttpException fe) {
++                    last = fe;
++                    appendLog("订阅[" + s.name + "] 下载源失败(" + (i + 1) + "/" + candidates.size() + ") "
++                            + (isDirect ? "直连" : hostOf(use)) + "：" + rootMsg(fe));
++                    if (isDirect) throw fe;   // 直连也 404/403：确认不可恢复
++                } catch (IOException ie) {
++                    last = ie;
++                    appendLog("订阅[" + s.name + "] 下载源失败(" + (i + 1) + "/" + candidates.size() + ") "
++                            + (isDirect ? "直连" : hostOf(use)) + "：" + rootMsg(ie));
+                 }
+             }
+-            if (!ok) throw new IOException(last == null ? "下载失败" : rootMsg(last));
++            if (usedUrl.isEmpty()) throw new IOException(last == null ? "下载失败" : rootMsg(last));
++            String sourceShow = usedUrl.equals(directUrl) ? "直连" : hostOf(usedUrl);
++            appendLog("订阅[" + s.name + "] 下载连接成功，使用源：" + sourceShow);
+ 
+             String sha = sha256File(tmp);
+             long len = tmp.length();
+@@ -5929,11 +6160,14 @@ public class MainActivity extends Activity {
+             if (useLen > 0 && len != useLen) {
+                 throw new IOException("订阅下载长度校验失败：期望 " + useLen + " 字节，实际 " + len + " 字节");
+             }
+-            // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知，但仍提交基线
+-            if (len > 0 && len == s.length && !s.sha256.isEmpty() && s.sha256.equalsIgnoreCase(sha)) {
+-                commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
++            String prevSha = !s.lastSha256.isEmpty() ? s.lastSha256 : s.sha256;
++            // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知，但记录下载结果
++            if (len > 0 && len == s.length && !prevSha.isEmpty() && prevSha.equalsIgnoreCase(sha)) {
++                markSubDownloadOk(s, useName, useTag, sha,
++                        s.lastLocalPath.isEmpty() ? s.localPath : s.lastLocalPath);
+                 setSubState(s, "已是最新", "");
+-                appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
++                appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载（版本 "
++                        + baselineShow + "，来源 " + sourceShow + "）");
+                 return;
+             }
+             boolean isApk = "apk".equals(s.assetType) || lower(useName).endsWith(".apk");
+@@ -5950,7 +6184,8 @@ public class MainActivity extends Activity {
+                 long newVc = Build.VERSION.SDK_INT >= 28 ? api.getLongVersionCode() : api.versionCode;
+                 long installedVc = installedVersionCode(api.packageName);
+                 if (installedVc > 0 && newVc <= installedVc) {
+-                    commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
++                    markSubDownloadOk(s, useName, useTag, sha,
++                            s.lastLocalPath.isEmpty() ? s.localPath : s.lastLocalPath);
+                     setSubState(s, "已是最新", "");
+                     appendLog("订阅[" + s.name + "] APK 版本不高于已安装（已装 vc" + installedVc
+                             + "，包内 vc" + newVc + "），跳过安装");
+@@ -5963,25 +6198,89 @@ public class MainActivity extends Activity {
+             s.lastDownloadName = useName;
+             s.lastDownloadPath = saved;
+             s.localPath = saved;
+-            commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
++            if (len > 0) s.length = len;
++            markSubDownloadOk(s, useName, useTag, sha, saved);
+             setSubState(s, "已下载", "");
+             if (isApk) notifySubApkReady(s);
+             else notifySubDone(s.name, useName, s.id);
+             appendLog("订阅[" + s.name + "] 新版本已保存到下载目录: " + useName
+-                    + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…，来源 " + useUrl + "）");
++                    + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…，版本 " + baselineShow
++                    + "，来源 " + sourceShow + "）");
+             if (manual) toast("[" + s.name + "] "
+                     + (isApk ? "新版本已下载，点击通知或列表「安装」" : "新版本已保存到下载目录"));
+         } catch (Exception e) {
+             String msg = rootMsg(e);
+-            setSubState(s, "失败", msg);
+-            appendLog("订阅[" + s.name + "] 下载失败: " + msg);
++            boolean net = isNetworkError(msg);
++            markSubDownloadFail(s, msg);
++            String nextStr = fmtClock(s.nextRetryTime);
++            setSubState(s, net ? "网络失败，已冷却" : "失败冷却", msg + "；下次重试 " + nextStr);
++            appendLog("订阅[" + s.name + "] 下载失败: " + msg
++                    + "（" + (net ? "网络失败" : "下载失败") + "，已冷却，下次重试 " + nextStr
++                    + (baselineShow.isEmpty() ? "" : "，当前基线版本 " + baselineShow) + "）");
+             if (manual) toast("[" + s.name + "] 下载失败: " + msg);
+         } finally {
+             // P1-5：不论成功失败都删除临时文件，避免每订阅滞留一份安装包副本
+             if (tmp.exists()) tmp.delete();
++            s.downloadBusy = false;
+         }
+     }
+ 
++    /** 下载单个 URL 到临时文件（仅 200 写入；404/403 抛 FatalHttpException 由调用方决定是否换源） */
++    private void downloadUrlToFile(String url, File tmp) throws IOException {
++        HttpURLConnection conn = open(url, null, null);
++        try {
++            int code = conn.getResponseCode();
++            if (code != 200) { checkFatalHttp(code); throw new IOException("HTTP " + code); }
++            InputStream in = conn.getInputStream();
++            FileOutputStream out = new FileOutputStream(tmp);
++            byte[] buf = new byte[65536];
++            int n;
++            try {
++                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
++            } finally {
++                try { out.close(); } catch (Exception ignored) {}
++                try { in.close(); } catch (Exception ignored) {}
++            }
++        } finally {
++            conn.disconnect();
++        }
++    }
++
++    /** 问题3：首次基线大文件「待下载」通知：点击打开应用，由用户手动点下载 */
++    private void notifySubPending(Subscription s, String fileName, long size) {
++        try {
++            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
++            if (nm == null) return;
++            if (Build.VERSION.SDK_INT >= 33
++                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
++                    != PackageManager.PERMISSION_GRANTED) {
++                return;
++            }
++            String chId = "shanzai_sub";
++            if (Build.VERSION.SDK_INT >= 26) {
++                NotificationChannel ch = new NotificationChannel(chId, "订阅更新",
++                        NotificationManager.IMPORTANCE_DEFAULT);
++                nm.createNotificationChannel(ch);
++            }
++            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
++            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
++            Intent open = new Intent(this, MainActivity.class);
++            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++            int nid = NOTIFY_SUB_PENDING + (int) (Math.abs(s.id) % 1000);
++            PendingIntent pi = PendingIntent.getActivity(this, nid, open, flags);
++            Notification.Builder b;
++            if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, chId);
++            else { b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT); }
++            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
++                    .setContentTitle("「" + s.name + "」发现新版本")
++                    .setContentText(fileName + (size > 0 ? " (" + human(size) + ")" : "")
++                            + " · 点击打开并手动下载")
++                    .setAutoCancel(true)
++                    .setContentIntent(pi);
++            nm.notify(nid, b.build());
++        } catch (Exception ignored) {}
++    }
++
+     /** 发布到公共下载子目录 Download/ShanzaiAutoUpdate/；返回 content:// uri 或文件路径 */
+     private String publishSubFile(File tmp, String name) throws IOException {
+         name = sanitizeName(name == null ? "" : name);
+@@ -6206,9 +6505,9 @@ public class MainActivity extends Activity {
+             infoCol.addView(nameT);
+             int stColor = COL_HINT;
+             if (s.state.startsWith("已是最新") || s.state.equals("已下载")) stColor = 0xFF66D88A;
+-            else if (s.state.startsWith("发现新版") || s.state.equals("下载中")) stColor = 0xFFFFB74D;
++            else if (s.state.startsWith("待下载") || s.state.startsWith("发现新版") || s.state.equals("下载中")) stColor = 0xFFFFB74D;
+             else if (s.state.equals("检查中")) stColor = COL_ACCENT;
+-            else if (s.state.startsWith("失败")) stColor = 0xFFFF7A7A;
++            else if (s.state.startsWith("失败") || s.state.startsWith("网络失败")) stColor = 0xFFFF7A7A;
+             TextView stateT = new TextView(this);
+             stateT.setText("● " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
+                     + (s.assetName.isEmpty() ? "" : " · " + s.assetName
+@@ -6233,8 +6532,17 @@ public class MainActivity extends Activity {
+             row.addView(head);
+ 
+             TextView metaT = new TextView(this);
+-            metaT.setText("上次检查: " + (s.lastCheck == 0 ? "未检查"
+-                    : new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(s.lastCheck))));
++            StringBuilder metaSb = new StringBuilder();
++            metaSb.append("上次检查: ").append(s.lastCheck == 0 ? "未检查"
++                    : new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(s.lastCheck)));
++            if (!s.tag.isEmpty() || !s.assetName.isEmpty()) {
++                metaSb.append(" · 基线: ").append(s.tag.isEmpty() ? s.assetName : s.tag);
++                if (s.length > 0) metaSb.append(" (").append(human(s.length)).append(")");
++            }
++            if (s.nextRetryTime > System.currentTimeMillis() && !s.lastError.isEmpty()) {
++                metaSb.append(" · 下次重试: ").append(fmtClock(s.nextRetryTime));
++            }
++            metaT.setText(metaSb.toString());
+             metaT.setTextSize(11);
+             metaT.setTextColor(TEXT_SUB);
+             metaT.setPadding(0, dp(4), 0, 0);
+@@ -6243,8 +6551,11 @@ public class MainActivity extends Activity {
+             LinearLayout btns = new LinearLayout(this);
+             btns.setOrientation(LinearLayout.HORIZONTAL);
+             btns.setPadding(0, dp(6), 0, 0);
+-            if (s.state.startsWith("发现新版")) {
+-                Button upd = primaryButton("下载");
++            final boolean canDownload = s.state.startsWith("待下载") || s.state.startsWith("发现新版");
++            final boolean canRetry = !canDownload
++                    && (s.state.startsWith("失败") || s.state.startsWith("网络失败"));
++            if (canDownload || canRetry) {
++                Button upd = primaryButton(canDownload ? "下载" : "重试");
+                 upd.setTextSize(11);
+                 upd.setOnClickListener(new View.OnClickListener() {
+                     @Override public void onClick(View v) {
+@@ -6266,7 +6577,7 @@ public class MainActivity extends Activity {
+                 @Override public void onClick(View v) { showSubDialog(s); }
+             });
+             LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+-            if (s.state.startsWith("发现新版")) elp.leftMargin = dp(6);
++            if (canDownload || canRetry) elp.leftMargin = dp(6);
+             btns.addView(editBtn, elp);
+             Button delBtn = dangerButton("删除");
+             delBtn.setTextSize(11);
+@@ -6289,8 +6600,10 @@ public class MainActivity extends Activity {
+             LinearLayout.LayoutParams dblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+             dblp.leftMargin = dp(6);
+             btns.addView(delBtn, dblp);
+-            boolean canInstall = "已下载".equals(s.state) && !s.localPath.isEmpty()
+-                    && lower(s.assetName).endsWith(".apk");
++            boolean canInstall = !s.localPath.isEmpty() && lower(s.assetName).endsWith(".apk")
++                    && (s.state.equals("已下载") || s.state.startsWith("已是最新"))
++                    && (s.tag.isEmpty() ? s.downloadedAsset.equals(s.assetName)
++                                        : s.downloadedTag.equals(s.tag));
+             if (canInstall) {
+                 Button insBtn = primaryButton("安装");
+                 insBtn.setTextSize(11);
+@@ -6314,6 +6627,18 @@ public class MainActivity extends Activity {
+                 break;
+             }
+         }
++        if (subQueueText != null) {
++            int nCheck = 0, nWait = 0, nDown = 0, nCool = 0, nLatest = 0;
++            for (Subscription s : subscriptions) {
++                if (s.state.equals("检查中")) nCheck++;
++                else if (s.state.startsWith("待下载") || s.state.startsWith("发现新版")) nWait++;
++                else if (s.state.equals("下载中")) nDown++;
++                else if (s.state.startsWith("失败") || s.state.startsWith("网络失败")) nCool++;
++                else if (s.state.startsWith("已是最新") || s.state.equals("已下载")) nLatest++;
++            }
++            subQueueText.setText("队列状态：检查中 " + nCheck + " · 待下载 " + nWait
++                    + " · 下载中 " + nDown + " · 失败冷却 " + nCool + " · 已是最新 " + nLatest);
++        }
+         subLastDownloadText.setText(recent.isEmpty() ? "尚未自动下载过文件" : recent);
+     }
+ 
