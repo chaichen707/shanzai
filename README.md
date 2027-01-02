@@ -63,14 +63,13 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 ├── gen_icon.py                     图标生成脚本
 ├── release/                        正式安装包（3.7 / vc38）
 ├── deliverables/                   3.2 全量源码深度审查报告
-├── verify/                         模拟器验证截图
-├── docs/
-│   ├── 2.4-第一批修改说明.md       2.4 第一批修复（① ② ③）修改说明
-│   ├── 2.4-第一批修改-千问阅读版.txt  修改前/后源码对照
-│   ├── code-review-2.5.md           2.5 代码审查报告与 2.6 修复记录
-│   ├── code-review-2.9-2.md        2.9 第三批审查报告（P1×2 / P2×2 / P3×2）
+├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
+├── scripts/                        仓库协作脚本
+├── archive/                        历史归档（详见 archive/README.md）
+│   ├── docs/                       2.4 修改说明、2.5 / 2.9 审查报告
+│   ├── logs/                       真机运行日志与索引（2.1 ~ 2.4）
 │   ├── snapshots/                  历史版本源码快照（2.1 ~ 2.4）
-│   └── logs/                       真机运行日志与索引
+│   └── screenshots/                历史验证截图
 ├── 使用说明.md
 └── README.md
 ```
@@ -81,10 +80,12 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 文档 | 说明 |
 |---|---|
-| [docs/2.4-第一批修改说明.md](docs/2.4-第一批修改说明.md) | 2.4 第一批修复：单流假成功、重连死循环、`.part` 并发与合并 |
-| [docs/2.4-第一批修改-千问阅读版.txt](docs/2.4-第一批修改-千问阅读版.txt) | 同一批修改的修改前/后完整源码对照 |
-| [docs/code-review-2.5.md](docs/code-review-2.5.md) | 2.5 自动更新链路代码审查（5 项 P1 / 5 项 P2）与 2.6 修复记录 |
-| [docs/code-review-2.9-2.md](docs/code-review-2.9-2.md) | 2.9 第三批审查（自动更新恢复/安装链路、历史、Service 等区域） |
+| [archive/docs/2.4-第一批修改说明.md](archive/docs/2.4-第一批修改说明.md) | 2.4 第一批修复：单流假成功、重连死循环、`.part` 并发与合并（历史归档） |
+| [archive/docs/2.4-第一批修改-千问阅读版.txt](archive/docs/2.4-第一批修改-千问阅读版.txt) | 同一批修改的修改前/后完整源码对照（历史归档） |
+| [archive/docs/code-review-2.5.md](archive/docs/code-review-2.5.md) | 2.5 自动更新链路代码审查（5 项 P1 / 5 项 P2）与 2.6 修复记录（历史归档） |
+| [archive/docs/code-review-2.9-2.md](archive/docs/code-review-2.9-2.md) | 2.9 第三批审查（自动更新恢复/安装链路、历史、Service 等区域）（历史归档） |
+| [docs/code-review-3.2-merged.md](docs/code-review-3.2-merged.md) | 3.2 双报告整合对照（主会话 + 并行会话 Rem） |
+| [docs/code-review-3.2-rem.md](docs/code-review-3.2-rem.md) | 并行会话 Rem 的 3.2 审查报告原文 |
 | [deliverables/code-review-3.2-deep.md](deliverables/code-review-3.2-deep.md) | 3.2 全量源码深度审查（2 P0 / 9 P1 / 10 P2）与 3.3 修复记录 |
 
 ### 版本历史（近期）
@@ -115,14 +116,14 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 文件 | 版本 | versionCode | 说明 |
 |---|---|---|---|
-| [docs/snapshots/Shanzai-2.1-vc3.zip](docs/snapshots/Shanzai-2.1-vc3.zip) | 2.1 | 3 | 早期源码快照 |
-| [docs/snapshots/Shanzai-2.2-vc4.zip](docs/snapshots/Shanzai-2.2-vc4.zip) | 2.2 | 4 | 增加 404 失效提示 |
-| [docs/snapshots/Shanzai-2.3-vc5.zip](docs/snapshots/Shanzai-2.3-vc5.zip) | 2.3 | 5 | 2.3 源码快照 |
-| [docs/snapshots/Shanzai-2.4-vc7.zip](docs/snapshots/Shanzai-2.4-vc7.zip) | 2.4 | 7 | 2.4 早期完整包（压缩包内含当时的 APK） |
+| [archive/snapshots/Shanzai-2.1-vc3.zip](archive/snapshots/Shanzai-2.1-vc3.zip) | 2.1 | 3 | 早期源码快照 |
+| [archive/snapshots/Shanzai-2.2-vc4.zip](archive/snapshots/Shanzai-2.2-vc4.zip) | 2.2 | 4 | 增加 404 失效提示 |
+| [archive/snapshots/Shanzai-2.3-vc5.zip](archive/snapshots/Shanzai-2.3-vc5.zip) | 2.3 | 5 | 2.3 源码快照 |
+| [archive/snapshots/Shanzai-2.4-vc7.zip](archive/snapshots/Shanzai-2.4-vc7.zip) | 2.4 | 7 | 2.4 早期完整包（压缩包内含当时的 APK） |
 
 ### 运行日志
 
-共 13 份真机日志（设备 realme RMX3800，Android 17 / API 37），覆盖 2.1 到 2.4 的调试过程，按导出时间排序，详见 [docs/logs/README.md](docs/logs/README.md)。
+共 13 份真机日志（设备 realme RMX3800，Android 17 / API 37），覆盖 2.1 到 2.4 的调试过程，按导出时间排序，详见 [archive/logs/README.md](archive/logs/README.md)。
 
 ## 构建
 
@@ -141,4 +142,4 @@ bash build.sh
 - 2.7 起默认禁止明文 HTTP 下载（仅保留模拟器测试地址例外）；粘贴 `http://` 直链会失败，请使用 HTTPS 链接。
 - 旧版本 APK 仍留在 GitHub Releases（`v2.4-vc16` 等），仓库目录只随最新版更新。
 - 签名文件（`shanzai.jks`、`.shanzai_pass`）不入库，仓库内 APK 由该证书签名，无法在本地复现同一签名。
-- `docs/snapshots/Shanzai-2.4-vc7.zip` 是历史完整包，内部保留当时构建的 APK，仅作归档。
+- `archive/snapshots/Shanzai-2.4-vc7.zip` 是历史完整包，内部保留当时构建的 APK，仅作归档。
