@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：3.8（versionCode 39）
+- 当前版本：3.9（versionCode 40）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -25,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-3.8-vc39.apk](release/Shanzai-3.8-vc39.apk)（279,527 字节，SHA-256 `dbf0127138a620f3ca78eb1ad65554abd0ee2a0334292d77d3f7bf60f9bd863a`）。
+最新安装包：[release/Shanzai-3.9-vc40.apk](release/Shanzai-3.9-vc40.apk)（279,527 字节，SHA-256 `1db22b1d2f0084134d52937eca907307e8341b43fc0c46d4ee98d60f60383bba`）。
 
-- 同为 GitHub Release [v3.8-vc39](../../releases/tag/v3.8-vc39) 的附件，可直接下载
+- 同为 GitHub Release [v3.9-vc40](../../releases/tag/v3.9-vc40) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -58,10 +58,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（3.8 / versionCode 39）
+├── app/                            当前源码（3.9 / versionCode 40）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（3.8 / vc39）
+├── release/                        正式安装包（3.9 / vc40）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
@@ -92,6 +92,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 3.9 | 40 | 404 诊断：指定 tag 的 Release 直链下载与二次解析均失败时，自动查仓库最新 Release 的 tag 与资产名，给出可操作提示，不再只报 HTTP 404 |
 | 3.8 | 39 | 直链不再先查 API；镜像并行测速（5 秒上限、64KB）；2MB 固定分块 + 24 并发 + 多镜像轮转；分块失败换镜像而非直连；去掉 finalUrl 绕过镜像 |
 | 3.7 | 38 | 自动镜像前缀池扩充至 11 个：新增 skybyte、gdpicp、cnxiaobai、sixyin、sina.dev、669966 等实测可用前缀，按速度排序 |
 | 3.6 | 37 | 手动镜像加速开关明确化：自定前缀优先于自动测速，前缀框随开关显隐；自动/手动镜像、自适应线程纳入显示项控制 |

@@ -4072,6 +4072,24 @@ public class MainActivity extends Activity {
         return matchReleaseAsset(assets, rl.requestedName);
     }
 
+    /** 404 诊断：指定 tag 的资产解析也失败时，查仓库最新 Release 给出可操作提示；查不到返回空串 */
+    private String diagnoseLatestRelease(ReleaseLink rl) {
+        try {
+            ReleaseLink latest = new ReleaseLink(rl.owner, rl.repo, null, rl.requestedName);
+            String[] tagOut = new String[]{""};
+            List<ReleaseAsset> assets = fetchReleaseAssets(latest, tagOut);
+            String tag = tagOut[0] == null ? "" : tagOut[0];
+            if (tag.isEmpty() && assets.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder("该 tag 或文件名可能不存在");
+            if (!tag.isEmpty()) sb.append("；仓库最新 Release 为 ").append(tag);
+            if (!assets.isEmpty()) sb.append("，可用资产：").append(assetNames(assets));
+            sb.append("（请核对链接后重试）");
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** 把解析结果应用到任务：真实 URL、真实文件名、大小 */
     private void applyResolvedAsset(Task t, ReleaseLink rl, ReleaseAsset a) {
         boolean renamed = a.name != null && !a.name.isEmpty() && !a.name.equals(t.name);
@@ -4150,9 +4168,18 @@ public class MainActivity extends Activity {
             if (rl != null && hasFatalHttp(e) && !t.releaseRetryDone) {
                 t.releaseRetryDone = true;
                 appendLog("下载返回 404，重新解析 Release 资产后重试: " + t.name);
-                ReleaseAsset a = resolveReleaseAsset(rl);
-                applyResolvedAsset(t, rl, a);
-                downloadTaskInner(t);
+                try {
+                    ReleaseAsset a = resolveReleaseAsset(rl);
+                    applyResolvedAsset(t, rl, a);
+                    downloadTaskInner(t);
+                } catch (Exception re) {
+                    String diag = diagnoseLatestRelease(rl);
+                    if (!diag.isEmpty()) {
+                        appendLog("404 诊断: " + diag);
+                        throw new IOException(diag + "（原始错误：" + rootMsg(re) + "）", re);
+                    }
+                    throw re;
+                }
             } else {
                 throw e;
             }
