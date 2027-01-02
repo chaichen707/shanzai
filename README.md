@@ -2,13 +2,14 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：3.9（versionCode 40）
+- 当前版本：4.0（versionCode 41）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
 ## 功能概览
 
-- **网页/直链解析**：支持 GitHub Release 页、仓库主页、普通网页和直接文件链接
+- **网页/直链解析**：支持 GitHub Release 页、仓库主页、releases / releases/latest / releases/tag 等项目地址（API 优先→HTML 回退，只列真实 Release 资产；无附件才给标注「源码包」的 codeload zip）与普通网页；不把网页 HTML 本身当文件候选；解析不到时明确提示
+- **DeepSeek 分享解析**：从分享内容中自动提取下载直链；单链接直接解析，多链接弹窗勾选
 - **DeepSeek 分享解析**：从分享内容中自动提取下载直链；单链接直接解析，多链接弹窗勾选
 - **剪贴板识别**：打开应用时自动识别纯链接、文本中的多个链接以及 DeepSeek 分享链接
 - **多线程下载**：固定 2MB 分块、每块新开连接，默认 24 并发，分块失败自动换镜像轮转、直连兜底；**自动镜像测速**下载 GitHub 资产时并行测速 11 个国内 gh-proxy 前缀（5 秒上限、64KB 探测），按速度排序，前几名分块轮转使用；**手动镜像加速**自定前缀、优先于自动测速；小文件自动单流
@@ -18,16 +19,16 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 - **原生滑块开关**：所有功能开关为系统设置风格滑块（Switch），候选项仍用对勾勾选文件
 - **自定义显示项**：侧边栏顶部「显示哪些设置项」可单独隐藏/恢复任意设置项（10 个独立开关，即时生效）
 - **深色科技风**：整站深蓝黑底 + 青→蓝渐变（进度条、大号百分比文字、闪电头部、订阅宣传卡），按钮带按压态，候选列表带扩展名徽标；下载中显示多线程分块进度条卡
-- **订阅式常驻更新**：侧边栏可添加 MAA / 终末地等订阅（GitHub Release 或固定直链），每次启动/回前台自动检查（10 分钟节流），发现新版本自动下载到 Download/ShanzaiAutoUpdate/ 并发通知；资产按关键词匹配（默认 win-x64 压缩包），SHA-256 去重防重复下载
+- **订阅式常驻更新**：预置 4 条常驻订阅——明日方舟 MAA（win-x64 zip）、终末地 ok-ef（China setup exe）、DSH-Go（arm64 apk）、DSHA（arm64/标准 apk），首次升级自动写入并由 SharedPreferences 标志位只播种一次，支持「恢复默认预置订阅」补回缺失项；每次启动/回前台自动检查（10 分钟节流），发现新版本自动下载到 Download/ShanzaiAutoUpdate/ 并通知；非 APK 通知文件路径，APK 下载后校验可解析/包名/版本号比已装新，通知点击「校验并安装」（不静默安装）；支持 GitHub 项目地址（仓库页/releases/latest 等）与关键词、体积、SHA-256 判重防重复下载
 - **辅助功能**：悬浮球、下载历史（最近 20 条）、运行日志导出（主页日志区默认折叠，点击展开）
 
 完整使用说明见 [使用说明.md](使用说明.md)。
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-3.9-vc40.apk](release/Shanzai-3.9-vc40.apk)（279,527 字节，SHA-256 `1db22b1d2f0084134d52937eca907307e8341b43fc0c46d4ee98d60f60383bba`）。
+最新安装包：[release/Shanzai-4.0-vc41.apk](release/Shanzai-4.0-vc41.apk)（283,623 字节，SHA-256 `7bedf9213670d7d9df1b24ae3f2d5193a7d2c6a6a2185fc9e20e6bf53d61d302`）。
 
-- 同为 GitHub Release [v3.9-vc40](../../releases/tag/v3.9-vc40) 的附件，可直接下载
+- 同为 GitHub Release [v4.0-vc41](../../releases/tag/v4.0-vc41) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -58,10 +59,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（3.9 / versionCode 40）
+├── app/                            当前源码（4.0 / versionCode 41）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（3.9 / vc40）
+├── release/                        正式安装包（4.0 / vc41）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
@@ -92,6 +93,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 4.0 | 41 | 预置 4 条常驻订阅（MAA / 终末地 ok-ef / DSH-Go / DSHA，首次升级自动播种+恢复默认按钮，APK 校验包名与版本后通知点击安装）；项目地址统一解析（仓库页/releases/latest/tag → API 优先→HTML 回退→源码包兜底），禁止把网页当候选 |
 | 3.9 | 40 | 404 诊断：指定 tag 的 Release 直链下载与二次解析均失败时，自动查仓库最新 Release 的 tag 与资产名，给出可操作提示，不再只报 HTTP 404 |
 | 3.8 | 39 | 直链不再先查 API；镜像并行测速（5 秒上限、64KB）；2MB 固定分块 + 24 并发 + 多镜像轮转；分块失败换镜像而非直连；去掉 finalUrl 绕过镜像 |
 | 3.7 | 38 | 自动镜像前缀池扩充至 11 个：新增 skybyte、gdpicp、cnxiaobai、sixyin、sina.dev、669966 等实测可用前缀，按速度排序 |

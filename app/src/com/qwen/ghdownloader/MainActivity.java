@@ -160,6 +160,9 @@ public class MainActivity extends Activity {
         long lastCheck = 0;
         String state = "未配置";
         String error = "";
+        String presetKey = "";             // 预置订阅标识（maa/okef/dshgo/dsha）；空=用户自建
+        String assetType = "";             // 预置类型：apk / zip / exe；空=按文件名推断
+        String expectedPkg = "";           // APK 预期包名（预置校验用）
         // P0-1：发现新版后的待提交基线快照；下载成功（或确认内容相同）后才一次性写回正式基线
         String pendingName = "", pendingUrl = "", pendingTag = "";
         String pendingEtag = "", pendingLm = "";
@@ -435,8 +438,13 @@ public class MainActivity extends Activity {
     private static class Candidate {
         final long id = CANDIDATE_SEQ.incrementAndGet();
         String url; String name; long size;
+        String note = "";                // 额外标注（如「源码包」）
         Candidate(String url, String name, long size) {
             this.url = url; this.name = name; this.size = size;
+        }
+        Candidate(String url, String name, long size, String note) {
+            this.url = url; this.name = name; this.size = size;
+            this.note = note == null ? "" : note;
         }
     }
 
@@ -478,6 +486,7 @@ public class MainActivity extends Activity {
         boolean acceptRanges;
         String etag = "";
         String lastModified = "";
+        String contentType = "";
     }
 
     /** 全局限速（四分之一秒配额） */
@@ -514,6 +523,7 @@ public class MainActivity extends Activity {
             appendLog("闪载 " + currentVersionName() + " (versionCode " + currentVersionCode() + ") 启动");   // Issue #19：跨版本会话可分段
             handleShareIntent(getIntent());
         }
+        handleInstallExtra(getIntent());
         if (loadSession() && hasUnfinished()) {
             setStatus("检测到未完成的下载任务，点「继续」接着下");
         }
@@ -541,6 +551,20 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleShareIntent(intent);
+        handleInstallExtra(intent);
+    }
+
+    /** 订阅 APK 通知点击：按订阅 id 进入「确认安装」流程（复用 subscribeInstall，不静默安装） */
+    private void handleInstallExtra(Intent intent) {
+        if (intent == null) return;
+        final long sid = intent.getLongExtra(EXTRA_INSTALL_SUB_ID, -1L);
+        if (sid < 0) return;
+        intent.removeExtra(EXTRA_INSTALL_SUB_ID);
+        final Subscription s = subById(sid);
+        if (s == null) return;
+        ui.post(new Runnable() {
+            @Override public void run() { subscribeInstall(s); }
+        });
     }
 
     private void handleShareIntent(Intent intent) {
@@ -1492,7 +1516,7 @@ public class MainActivity extends Activity {
         promoHead.addView(promoTitle, ptlp);
         promo.addView(promoHead);
         TextView promoSub = new TextView(this);
-        promoSub.setText("自动跟踪 MAA / 终末地的新版本，发现即保存到下载目录");
+        promoSub.setText("自动跟踪 MAA / 终末地 ok-ef / DSH-Go / DSHA 的新版本，发现即保存到下载目录");
         promoSub.setTextSize(12);
         promoSub.setTextColor(TEXT_SUB);
         promoSub.setPadding(0, dp(8), 0, dp(12));
@@ -1504,6 +1528,15 @@ public class MainActivity extends Activity {
         });
         promo.addView(subCheckBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        Button restorePresetBtn = plainButton("恢复默认预置订阅");
+        restorePresetBtn.setTextSize(13);
+        restorePresetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { restorePresetSubscriptions(); }
+        });
+        LinearLayout.LayoutParams rpbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        rpbp.topMargin = dp(8);
+        promo.addView(restorePresetBtn, rpbp);
         upd.addView(promo);
 
         // 轮播指示点（参考设计装饰）
@@ -3070,6 +3103,7 @@ public class MainActivity extends Activity {
                 try { si.finalUrl = c.getURL().toString(); } catch (Exception ignored) {}
                 si.etag = headerOrEmpty(c, "ETag");
                 si.lastModified = headerOrEmpty(c, "Last-Modified");
+                si.contentType = headerOrEmpty(c, "Content-Type");
                 if (code == 206) {
                     String cr = c.getHeaderField("Content-Range");
                     if (cr != null && cr.contains("/")) {
@@ -3154,32 +3188,35 @@ public class MainActivity extends Activity {
                             }
                         }
                         appendLog("批量模式：识别到 " + found.size() + " 个链接");
-                    } else if (looksLikeFile(input)) {
+                    } else if (looksLikeFile(input) || parseReleaseLink(stripMirrorPrefix(input)) != null) {
                         addCandidate(found, input, null);
                     } else {
-                        String html = fetchText(input);
-                        String base = input;
-                        Matcher m = Pattern.compile("href=\"([^\"]*releases/expanded_assets/[^\"]+)\"").matcher(html);
-                        List<String> fragments = new ArrayList<>();
-                        while (m.find()) fragments.add(absUrl(base, m.group(1)));
-                        for (String frag : fragments) {
-                            try {
-                                collectLinks(fetchText(frag), frag, found);
-                            } catch (Exception e) {
-                                appendLog("附件列表获取失败: " + e.getMessage());
+                        ReleaseLink project = parseProjectLink(input);
+                        if (project != null) {
+                            // GitHub 项目地址：只解析真实 Release 资产（API→HTML 回退），无资产时才给源码包
+                            found.putAll(resolveGithubProjectAssets(project));
+                            if (found.isEmpty()) {
+                                appendLog("解析提示：未找到可下载文件（该项目可能暂无 Release 附件）");
+                                toast("未找到可下载文件（该项目可能暂无 Release 附件）");
+                            }
+                        } else {
+                            String html = fetchText(input);
+                            collectLinks(html, input, found);
+                            if (found.isEmpty()) {
+                                // 普通网页未发现文件链接：若返回的是 HTML 页面，绝不把网页本身当候选
+                                SourceInfo si = probe(input);
+                                String ct = si == null ? "" : lower(si.contentType);
+                                boolean isHtml = ct.contains("text/html") || ct.contains("application/xhtml");
+                                if (si != null && !isHtml) {
+                                    addCandidate(found, input, null);
+                                    appendLog("该链接返回非 HTML 内容（Content-Type=" + ct + "），已作为文件候选");
+                                } else {
+                                    appendLog("解析提示：未找到可下载文件（该链接是网页，Content-Type="
+                                            + (ct.isEmpty() ? "未知" : ct) + "），未把网页本身作为候选");
+                                    toast("未找到可下载文件（该链接是网页，未发现文件链接）");
+                                }
                             }
                         }
-                        collectLinks(html, base, found);
-                        Matcher rm = Pattern.compile("github\\.com/([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(input.split("[?#]")[0]);
-                        if (rm.find()) {
-                            String owner = rm.group(1), repo = rm.group(2);
-                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/main", repo + "-main.zip");
-                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/master", repo + "-master.zip");
-                        }
-                    }
-                    if (found.isEmpty()) {
-                        addCandidate(found, input, null);
-                        appendLog("未发现文件链接，已把输入链接本身作为候选。");
                     }
                     int probed = 0;
                     for (Candidate c : found.values()) {
@@ -3194,7 +3231,8 @@ public class MainActivity extends Activity {
                             candidates.clear();
                             candidates.addAll(foundList);
                             showCandidates();
-                            setStatus("解析完成，共 " + foundList.size() + " 个候选，请勾选后下载");
+                            setStatus(foundList.isEmpty() ? "未找到可下载文件"
+                                    : "解析完成，共 " + foundList.size() + " 个候选，请勾选后下载");
                         }
                     });
                 } catch (final Exception e) {
@@ -3264,12 +3302,14 @@ public class MainActivity extends Activity {
         int dot = name.lastIndexOf('.');
         String ext = (dot > 0 && name.length() - dot > 1 && name.length() - dot <= 6)
                 ? name.substring(dot + 1).toUpperCase(Locale.ROOT) : "";
-        SpannableString sp = new SpannableString(name + size + (ext.isEmpty() ? "" : "  " + ext));
+        String note = (c.note == null || c.note.isEmpty()) ? "" : "  " + c.note;
+        SpannableString sp = new SpannableString(name + size + (ext.isEmpty() ? "" : "  " + ext) + note);
         if (!ext.isEmpty()) {
             int st = (name + size + "  ").length();
-            sp.setSpan(new android.text.style.BackgroundColorSpan(COL_BTN2_BG), st, sp.length(),
+            int en = st + ext.length();
+            sp.setSpan(new android.text.style.BackgroundColorSpan(COL_BTN2_BG), st, en,
                     SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sp.setSpan(new android.text.style.ForegroundColorSpan(COL_ACCENT), st, sp.length(),
+            sp.setSpan(new android.text.style.ForegroundColorSpan(COL_ACCENT), st, en,
                     SpannableString.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return sp;
@@ -3887,6 +3927,55 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    /** 识别 GitHub 项目/Release 页面地址（仓库页、releases、releases/latest、releases/tag/x），镜像前缀先剥离 */
+    private static ReleaseLink parseProjectLink(String url) {
+        try {
+            String u = stripMirrorPrefix(url.trim()).split("[?#]")[0];
+            Matcher m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/tag/([^/]+)/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, null);
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, null);
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, null);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * 把 GitHub 项目地址解析成真实 Release 资产候选：API 优先 → HTML 回退 → 都没有时仅给 codeload 源码包（标注「源码包」）。
+     * 绝不返回项目网页 URL 本身。
+     */
+    private LinkedHashMap<String, Candidate> resolveGithubProjectAssets(ReleaseLink rl) {
+        LinkedHashMap<String, Candidate> out = new LinkedHashMap<>();
+        String[] tagOut = new String[]{rl.tag == null ? "" : rl.tag};
+        try {
+            List<ReleaseAsset> assets = fetchReleaseAssets(rl, tagOut);
+            for (ReleaseAsset a : assets) addCandidate(out, a.url, a.name);
+            appendLog("项目解析：tag=" + (tagOut[0] == null || tagOut[0].isEmpty() ? "-" : tagOut[0])
+                    + "，找到 " + out.size() + " 个 Release 资产");
+            return out;
+        } catch (Exception e) {
+            appendLog("项目解析：未取得 Release 资产（" + rootMsg(e) + "），尝试源码包");
+        }
+        for (String br : new String[]{"main", "master"}) {
+            String zip = "https://codeload.github.com/" + rl.owner + "/" + rl.repo + "/zip/refs/heads/" + br;
+            SourceInfo si = probe(zip);
+            if (si != null) {
+                addCandidate(out, zip, rl.repo + "-" + br + ".zip");
+                Candidate c = out.get(zip);
+                if (c != null) c.note = "源码包";
+            }
+        }
+        if (out.isEmpty()) {
+            appendLog("项目解析：该项目暂无 Release 附件，也未找到可下载源码包");
+        } else {
+            appendLog("项目解析：该项目暂无 Release 附件，仅提供源码包候选（非可安装文件）");
+        }
+        return out;
+    }
+
     /** 直连 GET 文本（不走镜像、不带 Range），失败重试 retries 次 */
     private String httpGetText(String urlStr, String accept, int retries) throws IOException {
         IOException last = null;
@@ -3983,7 +4072,9 @@ public class MainActivity extends Activity {
             if (!list.isEmpty()) return list;
             throw new IOException("API 返回的资产列表为空");
         } catch (Exception apiErr) {
-            appendLog("GitHub API 解析失败(" + apiErr.getMessage() + ")，改用页面解析");
+            String am = apiErr.getMessage();
+            String hint = (am != null && am.contains("403")) ? "，可能触发 GitHub API 限流" : "";
+            appendLog("GitHub API 解析失败(" + am + hint + ")，改用页面解析");
         }
         // b) HTML 回退
         String tag = rl.isLatest() ? null : rl.tag;
@@ -5276,9 +5367,8 @@ public class MainActivity extends Activity {
         try {
             File f = subFile();
             if (!f.exists()) {
-                subscriptions.add(newSub("MAA"));
-                subscriptions.add(newSub("终末地MAA"));
-                saveSubscriptions();
+                // 新装：由预置播种统一写入 4 条默认常驻订阅
+                seedPresetSubscriptionsIfNeeded();
                 return;
             }
             BufferedReader r = new BufferedReader(new FileReader(f));
@@ -5310,6 +5400,9 @@ public class MainActivity extends Activity {
                 s.lastCheck = o.optLong("lastCheck", 0);
                 s.state = o.optString("state", "未配置");
                 s.error = o.optString("error", "");
+                s.presetKey = o.optString("presetKey", "");
+                s.assetType = o.optString("assetType", "");
+                s.expectedPkg = o.optString("expectedPkg", "");
                 s.pendingName = o.optString("pendingName", "");
                 s.pendingUrl = o.optString("pendingUrl", "");
                 s.pendingTag = o.optString("pendingTag", "");
@@ -5321,10 +5414,87 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             appendLog("订阅配置读取失败，已重置: " + e.getMessage());
             subscriptions.clear();
-            subscriptions.add(newSub("MAA"));
-            subscriptions.add(newSub("终末地MAA"));
-            saveSubscriptions();
+            prefs().edit().remove(PREF_PRESET_SEEDED).apply();
         }
+        // 旧版本升级：首次补写 4 条默认预置订阅（只播一次；用户之后删除/停用不会强行恢复）
+        seedPresetSubscriptionsIfNeeded();
+    }
+
+    /** 预置常驻订阅定义（仅首次播种 / 恢复默认预置订阅时使用） */
+    private static class PresetDef {
+        final String key, name, url, type, pkg;
+        PresetDef(String key, String name, String url, String type, String pkg) {
+            this.key = key; this.name = name; this.url = url; this.type = type; this.pkg = pkg;
+        }
+    }
+
+    private static final String PREF_PRESET_SEEDED = "preset_subscriptions_seeded_v1";
+    private static final String EXTRA_INSTALL_SUB_ID = "install_sub_id";
+
+    private static final PresetDef[] PRESET_SUBS = new PresetDef[]{
+            new PresetDef("maa", "明日方舟 MAA",
+                    "https://github.com/MaaAssistantArknights/MaaAssistantArknights/releases/latest",
+                    "zip", ""),
+            new PresetDef("okef", "终末地 ok-ef",
+                    "https://github.com/AliceJump/ok-end-field/releases/latest",
+                    "exe", ""),
+            new PresetDef("dshgo", "DSH-Go",
+                    "https://github.com/ccch1mneyyy/dsh-go/releases/latest",
+                    "apk", "io.github.ccch1mneyyy.dsh_app"),
+            new PresetDef("dsha", "DSHA",
+                    "https://github.com/DSH-APP/DSHA/releases/latest",
+                    "apk", "dsh.android.client")
+    };
+
+    /** 首次升级写入 4 条默认订阅（只执行一次；已删除/停用的用户订阅不会被恢复） */
+    private void seedPresetSubscriptionsIfNeeded() {
+        if (prefs().getBoolean(PREF_PRESET_SEEDED, false)) return;
+        // 清掉旧版遗留的空白默认项（MAA / 终末地MAA 且从未配置链接），避免与新预置重复
+        for (Iterator<Subscription> it = subscriptions.iterator(); it.hasNext(); ) {
+            Subscription s = it.next();
+            String n = s.name == null ? "" : s.name.trim();
+            boolean legacyEmpty = (s.url == null || s.url.trim().isEmpty())
+                    && ("MAA".equals(n) || "终末地MAA".equals(n));
+            if (legacyEmpty) it.remove();
+        }
+        int added = addMissingPresetSubscriptions();
+        prefs().edit().putBoolean(PREF_PRESET_SEEDED, true).apply();
+        saveSubscriptions();
+        appendLog("预置订阅：首次初始化 " + added + " 条默认常驻订阅");
+    }
+
+    /** 补回缺失的预置订阅（按 presetKey / 同 URL 去重，不重复添加、不改已有项），返回补回条数 */
+    private int addMissingPresetSubscriptions() {
+        int added = 0;
+        for (PresetDef d : PRESET_SUBS) {
+            boolean exists = false;
+            for (Subscription s : subscriptions) {
+                if (d.key.equals(s.presetKey)) { exists = true; break; }
+                if (s.url != null && s.url.trim().equalsIgnoreCase(d.url)) { exists = true; break; }
+            }
+            if (exists) continue;
+            Subscription s = newSub(d.name);
+            s.url = d.url;
+            s.presetKey = d.key;
+            s.assetType = d.type;
+            s.expectedPkg = d.pkg;
+            s.enabled = true;
+            s.autoDownload = true;
+            s.matchRules = "";
+            s.state = "待检查";
+            subscriptions.add(s);
+            added++;
+        }
+        return added;
+    }
+
+    /** 「恢复默认预置订阅」按钮：只补回缺失项，不重复添加 */
+    private void restorePresetSubscriptions() {
+        int added = addMissingPresetSubscriptions();
+        saveSubscriptions();
+        rebuildSubscriptions();
+        toast(added == 0 ? "预置订阅已齐全，无需恢复" : "已恢复 " + added + " 条预置订阅");
+        appendLog("预置订阅：恢复默认预置订阅，补回 " + added + " 条");
     }
 
     /** P1-3：加锁 + 临时文件原子替换，避免 subPool 多线程与主线程并发写坏配置 */
@@ -5356,6 +5526,9 @@ public class MainActivity extends Activity {
                 o.put("lastCheck", s.lastCheck);
                 o.put("state", s.state);
                 o.put("error", s.error);
+                o.put("presetKey", s.presetKey);
+                o.put("assetType", s.assetType);
+                o.put("expectedPkg", s.expectedPkg);
                 o.put("pendingName", s.pendingName);
                 o.put("pendingUrl", s.pendingUrl);
                 o.put("pendingTag", s.pendingTag);
@@ -5408,6 +5581,8 @@ public class MainActivity extends Activity {
             if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, decodePathSegment(m.group(3)));
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)").matcher(u);
             if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), decodePathSegment(m.group(4)));
+            m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases/latest/?$").matcher(u);
+            if (m.find()) return new ReleaseLink(m.group(1), m.group(2), null, null);
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)/releases(?:/tag/([^/?#]+))?/?$").matcher(u);
             if (m.find()) return new ReleaseLink(m.group(1), m.group(2), m.group(3), null);
             m = Pattern.compile("^https?://github\\.com/([^/]+)/([^/]+)(?:\\.git)?/?$").matcher(u);
@@ -5449,6 +5624,90 @@ public class MainActivity extends Activity {
         return hits.get(0);
     }
 
+    /** 源码包等非安装资产的识别（预置匹配时排除掉） */
+    private static boolean isSourceAsset(ReleaseAsset a) {
+        String n = lower(a.name);
+        String u = lower(a.url);
+        return n.contains("source") || u.contains("/archive/") || u.contains("/codeload");
+    }
+
+    /**
+     * 预置订阅的专属资产匹配：
+     *  maa   → 含 win-x64 且 .zip（排除 MAAComponent / DebugSymbol 等）
+     *  okef  → 优先 ok-ef-win32-China-setup*.exe；否则含 china 的 .exe（排除 Global）
+     *  dshgo → 含 arm64 且 .apk（排除 x64 / universal）
+     *  dsha  → 优先含 arm64 的 .apk；否则标准版 .apk；候选不唯一时列候选、不乱下
+     */
+    private ReleaseAsset matchPresetAsset(Subscription s, List<ReleaseAsset> assets, StringBuilder note) {
+        String key = s.presetKey == null ? "" : s.presetKey;
+        List<ReleaseAsset> clean = new ArrayList<>();
+        for (ReleaseAsset a : assets) {
+            if (!isSourceAsset(a)) clean.add(a);
+        }
+        List<ReleaseAsset> hits = new ArrayList<>();
+        if ("maa".equals(key)) {
+            for (ReleaseAsset a : clean) {
+                String n = lower(a.name);
+                if (n.endsWith(".zip") && n.contains("win-x64")
+                        && !n.contains("component") && !n.contains("debug") && !n.contains("symbol")) {
+                    hits.add(a);
+                }
+            }
+        } else if ("okef".equals(key)) {
+            for (ReleaseAsset a : clean) {
+                String n = lower(a.name);
+                if (n.endsWith(".exe") && n.contains("ok-ef-win32-china-setup")) hits.add(a);
+            }
+            if (hits.isEmpty()) {
+                for (ReleaseAsset a : clean) {
+                    String n = lower(a.name);
+                    if (n.endsWith(".exe") && n.contains("china") && !n.contains("global")) hits.add(a);
+                }
+            }
+        } else if ("dshgo".equals(key)) {
+            for (ReleaseAsset a : clean) {
+                String n = lower(a.name);
+                if (n.endsWith(".apk") && n.contains("arm64")
+                        && !n.contains("x64") && !n.contains("universal")) {
+                    hits.add(a);
+                }
+            }
+        } else if ("dsha".equals(key)) {
+            for (ReleaseAsset a : clean) {
+                String n = lower(a.name);
+                if (n.endsWith(".apk") && n.contains("arm64")) hits.add(a);
+            }
+            if (hits.isEmpty()) {
+                for (ReleaseAsset a : clean) {
+                    if (lower(a.name).endsWith(".apk")) hits.add(a);
+                }
+            }
+            if (hits.size() > 1) {
+                // 候选不唯一：只列候选不乱下（arm64 多个或标准版多个都适用）
+                note.append("候选不唯一，请手动选择：").append(assetNames(hits));
+                return null;
+            }
+        }
+        if (hits.isEmpty()) {
+            note.append("未命中预置规则[").append(key).append("]，候选：").append(assetNames(assets));
+            return null;
+        }
+        if (hits.size() == 1) return hits.get(0);
+        long max = -1;
+        ReleaseAsset best = null;
+        boolean tie = false;
+        for (ReleaseAsset a : hits) {
+            if (a.size > max) { max = a.size; best = a; tie = false; }
+            else if (a.size == max && max > 0) tie = true;
+        }
+        if (best != null && !tie) {
+            note.append("命中 ").append(hits.size()).append(" 个，已选体积最大的 ").append(best.name);
+            return best;
+        }
+        note.append("命中 ").append(hits.size()).append(" 个且体积相同，已选第一个 ").append(hits.get(0).name);
+        return hits.get(0);
+    }
+
     /** 调度：manual=true 立即跑全部启用订阅；否则按 10 分钟节流。每订阅独立任务，同订阅互斥 */
     private void runSubscriptionChecks(final boolean manual) {
         if (subPool == null) subPool = Executors.newFixedThreadPool(2);
@@ -5470,11 +5729,40 @@ public class MainActivity extends Activity {
     }
 
     /** 单订阅检查：GitHub Release 走资产匹配，普通直链走探测；基线任一变化判为新版 */
+    /** 已安装应用的版本号；未安装或不可见返回 -1 */
+    private long installedVersionCode(String pkg) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    /** 订阅上次保存的本地文件是否仍然存在且非空 */
+    private boolean subLocalFileExists(Subscription s) {
+        try {
+            String p = s.localPath == null ? "" : s.localPath.trim();
+            if (p.isEmpty()) return false;
+            if (p.startsWith("content://")) {
+                InputStream in = getContentResolver().openInputStream(Uri.parse(p));
+                if (in == null) return false;
+                try { in.close(); } catch (Exception ignored) {}
+                return true;
+            }
+            File f = new File(p);
+            return f.exists() && f.length() > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void checkSubscription(Subscription s, boolean manual) {
         try {
             setSubState(s, "检查中", "");
             s.lastCheck = System.currentTimeMillis();
             String url = s.url.trim();
+            appendLog("订阅[" + s.name + "] 开始检查: " + url);
             ReleaseLink rl = parseSubLink(url);
             String newTag = "", newName = "", newUrl = "", newEtag = "", newLm = "";
             long newLen = -1;
@@ -5483,7 +5771,9 @@ public class MainActivity extends Activity {
                 String[] tagOut = new String[]{""};
                 List<ReleaseAsset> assets = fetchReleaseAssets(rl, tagOut);
                 newTag = tagOut[0] == null ? "" : tagOut[0];
-                ReleaseAsset a = matchSubAsset(assets, s.matchRules, note);
+                ReleaseAsset a = (s.presetKey != null && !s.presetKey.isEmpty())
+                        ? matchPresetAsset(s, assets, note)
+                        : matchSubAsset(assets, s.matchRules, note);
                 if (a == null) throw new IOException(note.toString());
                 newName = a.name;
                 newUrl = a.url;
@@ -5501,7 +5791,8 @@ public class MainActivity extends Activity {
                 newName = nameFromUrl(newUrl);
             }
             appendLog("订阅[" + s.name + "] 检查完成：tag=" + (newTag.isEmpty() ? "-" : newTag)
-                    + "，资产=" + newName + (note.length() > 0 ? "（" + note + "）" : ""));
+                    + "，资产=" + newName + (newLen > 0 ? " (" + human(newLen) + ")" : "")
+                    + "，URL=" + newUrl + (note.length() > 0 ? "（" + note + "）" : ""));
 
             boolean hasBaseline = s.assetName != null && !s.assetName.isEmpty();
             // P2-9：URL 不参与变更判定（直链 finalUrl 常带 CDN 轮转签名，每次不同会导致误判重复下载）
@@ -5518,6 +5809,16 @@ public class MainActivity extends Activity {
             if (!changed) {
                 clearSubPending(s);
                 setSubState(s, "已是最新", "");
+                appendLog("订阅[" + s.name + "] 无变化，跳过下载（" + newTag + " / " + newName + "）");
+                if (manual) toast("[" + s.name + "] 已是最新");
+                return;
+            }
+            // 首次无基线时：本地已有对应文件则只记录基线，不重复下载
+            if (!hasBaseline && subLocalFileExists(s)) {
+                commitSubBaseline(s, newName, newUrl, newTag, newEtag, newLm, newLen, s.sha256, newLen);
+                setSubState(s, "已是最新", "");
+                appendLog("订阅[" + s.name + "] 首次基线：本地已有对应文件，记录基线不重复下载（"
+                        + newName + " → " + s.localPath + "）");
                 if (manual) toast("[" + s.name + "] 已是最新");
                 return;
             }
@@ -5531,10 +5832,14 @@ public class MainActivity extends Activity {
             if (hasBaseline) {
                 appendLog("订阅[" + s.name + "] 发现新版本："
                         + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
+            } else {
+                appendLog("订阅[" + s.name + "] 首次基线：将下载当前最新版 " + newName
+                        + (newLen > 0 ? " (" + human(newLen) + ")" : ""));
             }
             setSubState(s, "发现新版", "");
             if (s.wifiOnly && !isWifi()) {
                 setSubState(s, "发现新版（等待WiFi）", "");
+                appendLog("订阅[" + s.name + "] 已发现新版，等待 WiFi（仅 WiFi 时下载）");
                 return;
             }
             if (!s.autoDownload && hasBaseline) {
@@ -5584,6 +5889,7 @@ public class MainActivity extends Activity {
             long useLen = hasPending ? s.pendingLen : s.length;
             if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
             setSubState(s, "下载中", "");
+            appendLog("订阅[" + s.name + "] 开始下载: " + useUrl + "（资产 " + useName + "）");
             String mirrorUrl = applyMirror(useUrl, sessionMirrorOn, sessionMirrorPrefix);
             IOException last = null;
             boolean ok = false;
@@ -5630,16 +5936,41 @@ public class MainActivity extends Activity {
                 appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
                 return;
             }
+            boolean isApk = "apk".equals(s.assetType) || lower(useName).endsWith(".apk");
+            if (isApk) {
+                // APK 订阅：解析校验包名 + 版本号比已装新（不静默安装，通知点击后走确认安装流程）
+                PackageInfo api = getPackageManager().getPackageArchiveInfo(tmp.getAbsolutePath(), 0);
+                if (api == null || api.packageName == null || api.packageName.isEmpty()) {
+                    throw new IOException("APK 无法解析（PackageInfo 为空），已放弃");
+                }
+                String wantPkg = s.expectedPkg == null ? "" : s.expectedPkg.trim();
+                if (!wantPkg.isEmpty() && !wantPkg.equals(api.packageName)) {
+                    throw new IOException("APK 包名不符：期望 " + wantPkg + "，实际 " + api.packageName);
+                }
+                long newVc = Build.VERSION.SDK_INT >= 28 ? api.getLongVersionCode() : api.versionCode;
+                long installedVc = installedVersionCode(api.packageName);
+                if (installedVc > 0 && newVc <= installedVc) {
+                    commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
+                    setSubState(s, "已是最新", "");
+                    appendLog("订阅[" + s.name + "] APK 版本不高于已安装（已装 vc" + installedVc
+                            + "，包内 vc" + newVc + "），跳过安装");
+                    return;
+                }
+                appendLog("订阅[" + s.name + "] APK 校验通过：包名 " + api.packageName
+                        + "，包内 vc" + newVc + (installedVc > 0 ? " > 已装 vc" + installedVc : "（未安装）"));
+            }
             String saved = publishSubFile(tmp, useName);
             s.lastDownloadName = useName;
             s.lastDownloadPath = saved;
             s.localPath = saved;
             commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
             setSubState(s, "已下载", "");
-            notifySubDone(s.name, useName, s.id);
+            if (isApk) notifySubApkReady(s);
+            else notifySubDone(s.name, useName, s.id);
             appendLog("订阅[" + s.name + "] 新版本已保存到下载目录: " + useName
-                    + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…）");
-            if (manual) toast("[" + s.name + "] 新版本已保存到下载目录");
+                    + "（" + human(len) + "，SHA-256 " + sha.substring(0, 8) + "…，来源 " + useUrl + "）");
+            if (manual) toast("[" + s.name + "] "
+                    + (isApk ? "新版本已下载，点击通知或列表「安装」" : "新版本已保存到下载目录"));
         } catch (Exception e) {
             String msg = rootMsg(e);
             setSubState(s, "失败", msg);
@@ -5726,10 +6057,45 @@ public class MainActivity extends Activity {
             else { b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT); }
             b.setSmallIcon(android.R.drawable.stat_sys_download_done)
                     .setContentTitle("「" + subName + "」已更新")
-                    .setContentText(fileName + " 已保存到下载目录")
+                    .setContentText(fileName + " 已保存到 Download/ShanzaiAutoUpdate/")
                     .setAutoCancel(true)
                     .setContentIntent(pi);
             nm.notify(NOTIFY_SUB_DONE + (int) (Math.abs(subId) % 1000), b.build());
+        } catch (Exception ignored) {}
+    }
+
+    /** APK 订阅下载完成：通知「点击校验并安装」，点了才走确认安装流程（不静默安装） */
+    private void notifySubApkReady(Subscription s) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            String chId = "shanzai_sub";
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(chId, "订阅更新",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.putExtra(EXTRA_INSTALL_SUB_ID, s.id);
+            int nid = NOTIFY_SUB_DONE + (int) (Math.abs(s.id) % 1000);
+            PendingIntent pi = PendingIntent.getActivity(this, nid, open, flags);
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, chId);
+            else b = new Notification.Builder(this).setPriority(Notification.PRIORITY_DEFAULT);
+            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("「" + s.name + "」新版本已下载")
+                    .setContentText(s.lastDownloadName + " · 点击校验并安装")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            nm.notify(nid, b.build());
         } catch (Exception ignored) {}
     }
 
@@ -5737,7 +6103,8 @@ public class MainActivity extends Activity {
     private void subscribeInstall(Subscription s) {
         installUri = null;
         installFile = null;
-        lastPublishedName = s.assetName;
+        lastPublishedName = (s.lastDownloadName == null || s.lastDownloadName.isEmpty())
+                ? s.assetName : s.lastDownloadName;
         String p = s.localPath == null ? "" : s.localPath;
         if (p.startsWith("content://")) {
             installUri = Uri.parse(p);
@@ -5771,6 +6138,11 @@ public class MainActivity extends Activity {
             final PackageInfo pi = getPackageManager().getPackageArchiveInfo(probe.getAbsolutePath(), 0);
             if (pi == null || pi.packageName == null || pi.packageName.isEmpty()) {
                 toast("安装包无效（无法解析包名），已取消安装");
+                return;
+            }
+            String wantPkg = s.expectedPkg == null ? "" : s.expectedPkg.trim();
+            if (!wantPkg.isEmpty() && !wantPkg.equals(pi.packageName)) {
+                toast("安装包包名不符（期望 " + wantPkg + "，实际 " + pi.packageName + "），已取消安装");
                 return;
             }
             final String pkgName = pi.packageName;
@@ -5839,7 +6211,8 @@ public class MainActivity extends Activity {
             else if (s.state.startsWith("失败")) stColor = 0xFFFF7A7A;
             TextView stateT = new TextView(this);
             stateT.setText("● " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
-                    + (s.assetName.isEmpty() ? "" : " · " + s.assetName));
+                    + (s.assetName.isEmpty() ? "" : " · " + s.assetName
+                       + (s.length > 0 ? " (" + human(s.length) + ")" : "")));
             stateT.setTextSize(11);
             stateT.setTextColor(stColor);
             infoCol.addView(stateT);
@@ -5963,7 +6336,7 @@ public class MainActivity extends Activity {
         autoS.setText("发现新版本自动下载");
         autoS.setTextSize(12);
         final EditText rulesE = new EditText(this);
-        rulesE.setHint("资产匹配关键词（逗号分隔，留空=win-x64,zip）");
+        rulesE.setHint("资产匹配关键词（逗号分隔；预置订阅留空=内置规则，留空=win-x64,zip）");
         rulesE.setSingleLine(true);
         if (editing != null) {
             nameE.setText(editing.name);
@@ -5999,12 +6372,14 @@ public class MainActivity extends Activity {
                         final Subscription s = editing != null ? editing
                                 : newSub(name.isEmpty() ? "订阅" : name);
                         final boolean isNew = editing == null;
+                        final String oldUrl = s.url == null ? "" : s.url;
+                        final String oldRules = s.matchRules == null ? "" : s.matchRules;
                         if (isNew) subscriptions.add(s);
                         s.name = name;
                         s.url = url;
                         String newRules = rulesE.getText().toString().trim();
-                        // P1-6：修改链接或匹配规则后重置旧基线与待提交快照，避免继续用旧资产名发布
-                        if (!isNew && (!url.equals(s.url) || !newRules.equals(s.matchRules))) {
+                        // 修改链接或匹配规则后重置旧基线与待提交快照，避免继续用旧资产名发布
+                        if (!isNew && (!url.equals(oldUrl) || !newRules.equals(oldRules))) {
                             s.assetName = ""; s.assetUrl = ""; s.tag = "";
                             s.etag = ""; s.lastModified = ""; s.length = -1; s.sha256 = "";
                             s.localPath = ""; s.lastDownloadName = ""; s.lastDownloadPath = "";
@@ -6012,6 +6387,8 @@ public class MainActivity extends Activity {
                             s.state = url.isEmpty() ? "未配置" : "待检查";
                             s.error = "";
                         }
+                        if (!isNew && !url.equals(oldUrl)) s.presetKey = "";   // 改了链接即退出预置匹配
+                        if (!newRules.isEmpty()) s.presetKey = "";              // 用户填写自定义规则则按规则匹配
                         s.wifiOnly = wifiS.isChecked();
                         s.autoDownload = autoS.isChecked();
                         s.matchRules = newRules;
