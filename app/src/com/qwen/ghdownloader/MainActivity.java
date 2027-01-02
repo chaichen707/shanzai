@@ -123,6 +123,7 @@ public class MainActivity extends Activity {
     private int currentTab = 0;
     private final List<TextView> tabIcons = new ArrayList<>();
     private final List<TextView> tabTexts = new ArrayList<>();
+    private final List<LinearLayout> tabItems = new ArrayList<>();
     private EditText homeSearch;                  // 候选列表过滤
     private LinearLayout taskListContainer;        // 任务队列卡
     private int taskRowBuilt = -1;
@@ -304,8 +305,9 @@ public class MainActivity extends Activity {
     private static final long RETRY_MAX_MS = 8000L;
     private static final long RETRY_JITTER_MS = 300L;
 
-    private static final int BLUE = Color.parseColor("#1E88E5");
-    private static final int DARK_BLUE = Color.parseColor("#1565C0");
+    // v4.2 亮蓝色板：主蓝整体提亮，辅以青/紫/薄荷/琥珀/粉点缀，避免整屏单调深蓝灰
+    private static final int BLUE = Color.parseColor("#4DA3FF");
+    private static final int DARK_BLUE = Color.parseColor("#2E7BE8");
     // 深浅双主题色板：buildUi 开头按系统夜间模式解析（resolveThemeColors），深浅切换走 Activity 重建
     private int TEXT_MAIN;
     private int TEXT_SUB;
@@ -317,8 +319,25 @@ public class MainActivity extends Activity {
     private int COL_BTN2_BG, COL_BTN2_PRESSED, COL_ACCENT;
     private int COL_DANGER_TEXT, COL_DANGER_BG, COL_DANGER_PRESSED;
     private int COL_TRACK;                                   // 进度条轨道
-    private static final int GRAD_A = 0xFF35D6FF;            // 青（参考设计渐变起点）
-    private static final int GRAD_B = 0xFF2F6BFF;            // 蓝（参考设计渐变终点）
+    private static final int GRAD_A = 0xFF6FD2FF;            // 亮天蓝（渐变起点）
+    private static final int GRAD_B = 0xFF4A8CFF;            // 明亮蓝（渐变终点）
+    /** 分区点缀色：卡片标题竖条 / 卡片背景晕染 / 分块进度条轮转使用 */
+    private static final int[] ZONE_COLORS = {
+        0xFF5CB6FF,   // 亮蓝
+        0xFF4EDDD0,   // 青绿
+        0xFFA88BFF,   // 柔紫
+        0xFF6FE3A8,   // 薄荷绿
+        0xFFFFC46B,   // 琥珀
+        0xFFFF8FB1    // 柔粉
+    };
+    /** 两色按 ratio 混合（ratio=0 取 base，1 取 tint），用于卡片淡晕染与渐变起点 */
+    private static int blend(int base, int tint, float ratio) {
+        int r = (int) (Color.red(base) + (Color.red(tint) - Color.red(base)) * ratio);
+        int g = (int) (Color.green(base) + (Color.green(tint) - Color.green(base)) * ratio);
+        int b = (int) (Color.blue(base) + (Color.blue(tint) - Color.blue(base)) * ratio);
+        return Color.rgb(r, g, b);
+    }
+    private int cardZoneSeq = 0;                            // 分区色轮转序号，buildUi 开头重置
     private LinearLayout chunkCard, chunkBars;               // 多线程分块进度卡
     private int chunkCountBuilt = 0;
 
@@ -326,31 +345,39 @@ public class MainActivity extends Activity {
     /** 参考设计色板：深色科技风（青→蓝渐变强调色），主界面统一使用该观感 */
     private void resolveThemeColors() {
         TEXT_MAIN = Color.parseColor("#E9EEF8");
-        TEXT_SUB = Color.parseColor("#8B98B0");
+        TEXT_SUB = Color.parseColor("#9AAAC4");
         COL_BG = Color.parseColor("#0B0F1A");
         COL_CARD = Color.parseColor("#151C2C");
-        COL_INPUT_BG = Color.parseColor("#1B2436");
-        COL_INPUT_STROKE = Color.parseColor("#27334C");
+        COL_INPUT_BG = Color.parseColor("#1B2942");
+        COL_INPUT_STROKE = Color.parseColor("#33456B");
         COL_LOG_BG = Color.parseColor("#0D1422");
-        COL_LOG_TEXT = Color.parseColor("#8B98B0");
-        COL_CHECK_TEXT = Color.parseColor("#C9D4E6");
-        COL_HINT = Color.parseColor("#63718C");
-        COL_BTN2_BG = Color.parseColor("#1C2740");
-        COL_BTN2_PRESSED = Color.parseColor("#263454");
-        COL_ACCENT = Color.parseColor("#35D6FF");
-        COL_DANGER_TEXT = Color.parseColor("#FF7A7A");
+        COL_LOG_TEXT = Color.parseColor("#9AAAC4");
+        COL_CHECK_TEXT = Color.parseColor("#D5E1F2");
+        COL_HINT = Color.parseColor("#7186A6");
+        COL_BTN2_BG = Color.parseColor("#1E2B48");
+        COL_BTN2_PRESSED = Color.parseColor("#2C3E68");
+        COL_ACCENT = Color.parseColor("#5CB6FF");
+        COL_DANGER_TEXT = Color.parseColor("#FF8C8C");
         COL_DANGER_BG = Color.parseColor("#33222A");
         COL_DANGER_PRESSED = Color.parseColor("#452A30");
-        COL_TRACK = Color.parseColor("#222D45");
+        COL_TRACK = Color.parseColor("#2B3A5E");
     }
 
     /** 青→蓝渐变胶囊进度条（参考设计） */
     private android.graphics.drawable.Drawable gradientProgressBarDrawable() {
+        return gradientProgressBarDrawable(-1);
+    }
+
+    /** idx<0 用主渐变；idx>=0 按分区色轮转，让多分块进度条不再一片同色 */
+    private android.graphics.drawable.Drawable gradientProgressBarDrawable(int idx) {
         GradientDrawable track = new GradientDrawable();
         track.setColor(COL_TRACK);
         track.setCornerRadius(dp(8));
+        int zone = idx < 0 ? GRAD_B : ZONE_COLORS[idx % ZONE_COLORS.length];
+        int[] colors = idx < 0 ? new int[]{GRAD_A, GRAD_B}
+                : new int[]{blend(zone, Color.WHITE, 0.32f), zone};
         GradientDrawable fill = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{GRAD_A, GRAD_B});
+                colors);
         fill.setCornerRadius(dp(8));
         android.graphics.drawable.ClipDrawable clip = new android.graphics.drawable.ClipDrawable(
                 fill, Gravity.LEFT, android.graphics.drawable.ClipDrawable.HORIZONTAL);
@@ -385,7 +412,7 @@ public class MainActivity extends Activity {
                 primary ? new int[]{GRAD_A, GRAD_B} : new int[]{COL_BTN2_BG, COL_BTN2_BG});
         normal.setShape(GradientDrawable.OVAL);
         GradientDrawable pressed = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                primary ? new int[]{0xFF2F6BFF, 0xFF1E4FC0} : new int[]{COL_BTN2_PRESSED, COL_BTN2_PRESSED});
+                primary ? new int[]{0xFF4A8CFF, 0xFF2E6AE0} : new int[]{COL_BTN2_PRESSED, COL_BTN2_PRESSED});
         pressed.setShape(GradientDrawable.OVAL);
         b.setBackground(pressable(normal, pressed));
         b.setStateListAnimator(null);
@@ -397,7 +424,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 24) {
             int[][] ss = {{android.R.attr.state_checked}, {}};
             s.setTrackTintList(new android.content.res.ColorStateList(ss,
-                    new int[]{0xFF35D6FF, 0xFF2A3450}));
+                    new int[]{0xFF5CB6FF, 0xFF34446A}));
             s.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
         }
     }
@@ -419,7 +446,7 @@ public class MainActivity extends Activity {
             for (int i = 0; i < bars; i++) {
                 ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
                 pb.setMax(1000);
-                pb.setProgressDrawable(gradientProgressBarDrawable());
+                pb.setProgressDrawable(gradientProgressBarDrawable(i));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
                 lp.topMargin = dp(4);
@@ -1133,10 +1160,20 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    /** 卡片背景：深底 + 分区色淡晕染渐变，让各卡片有层次又不刺眼 */
+    private GradientDrawable cardBackground(int zone) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.BR_TL,
+                new int[]{blend(COL_CARD, zone, 0.10f), COL_CARD});
+        d.setCornerRadius(dp(18));
+        return d;
+    }
+
     private LinearLayout newCard(String sectionTitle) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundRect(COL_CARD, 18));
+        int zone = ZONE_COLORS[cardZoneSeq % ZONE_COLORS.length];
+        cardZoneSeq++;
+        card.setBackground(cardBackground(zone));
         card.setElevation(dp(2));
         card.setPadding(dp(16), dp(14), dp(16), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -1149,7 +1186,7 @@ public class MainActivity extends Activity {
             head.setGravity(Gravity.CENTER_VERTICAL);
             head.setPadding(0, 0, 0, dp(10));
             View bar = new View(this);
-            bar.setBackground(roundRect(BLUE, 2));
+            bar.setBackground(roundRect(zone, 2));
             head.addView(bar, new LinearLayout.LayoutParams(dp(4), dp(16)));
             TextView t = new TextView(this);
             t.setText(sectionTitle);
@@ -1172,7 +1209,7 @@ public class MainActivity extends Activity {
         b.setTextSize(15);
         b.setTypeface(null, Typeface.BOLD);
         b.setBackground(pressable(gradient(BLUE, DARK_BLUE, 26),
-                gradient(DARK_BLUE, Color.parseColor("#0D47A1"), 26)));
+                gradient(DARK_BLUE, Color.parseColor("#1D5FCF"), 26)));
         b.setStateListAnimator(null);
         b.setAllCaps(false);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -1201,6 +1238,7 @@ public class MainActivity extends Activity {
 
     private void buildUi() {
         resolveThemeColors();
+        cardZoneSeq = 0;
         rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(COL_BG);
         // 全屏绘制后把状态栏/导航栏/输入法高度转成 padding：背景铺满，内容不被遮挡
@@ -1891,7 +1929,7 @@ public class MainActivity extends Activity {
                 new int[]{GRAD_A, GRAD_B});
         fabBg.setShape(GradientDrawable.OVAL);
         GradientDrawable fabPressed = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xFF2F6BFF, 0xFF1E4FC0});
+                new int[]{0xFF4A8CFF, 0xFF2E6AE0});
         fabPressed.setShape(GradientDrawable.OVAL);
         fab.setBackground(pressable(fabBg, fabPressed));
         fab.setOnClickListener(new View.OnClickListener() {
@@ -1993,6 +2031,9 @@ public class MainActivity extends Activity {
             int c = (i == idx) ? COL_ACCENT : COL_HINT;
             tabIcons.get(i).setTextColor(c);
             tabTexts.get(i).setTextColor(c);
+            if (i < tabItems.size()) {
+                tabItems.get(i).setBackground(i == idx ? tabSelectedBg() : null);
+            }
         }
         if (idx == 1) rebuildSubscriptions();
     }
@@ -2007,6 +2048,15 @@ public class MainActivity extends Activity {
                 .start();
     }
 
+    /** 底部导航选中态：亮蓝淡渐变胶囊，替代原来只换文字颜色 */
+    private GradientDrawable tabSelectedBg() {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{blend(COL_CARD, 0xFF5CB6FF, 0.20f),
+                          blend(COL_CARD, 0xFFA88BFF, 0.12f)});
+        d.setCornerRadius(dp(14));
+        return d;
+    }
+
     private View buildBottomNav() {
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
@@ -2019,7 +2069,13 @@ public class MainActivity extends Activity {
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
             item.setGravity(Gravity.CENTER);
-            item.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            ilp.leftMargin = dp(8);
+            ilp.rightMargin = dp(8);
+            ilp.topMargin = dp(6);
+            ilp.bottomMargin = dp(6);
+            item.setLayoutParams(ilp);
             TextView ic = new TextView(this);
             ic.setText(icons[i]);
             ic.setTextSize(19);
@@ -2035,6 +2091,7 @@ public class MainActivity extends Activity {
             });
             tabIcons.add(ic);
             tabTexts.add(tx);
+            tabItems.add(item);
             nav.addView(item);
         }
         return nav;
@@ -2169,7 +2226,7 @@ public class MainActivity extends Activity {
             area.lineTo(w, h);
             area.close();
             Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-            fill.setShader(new LinearGradient(0, 0, 0, h, 0x6635D6FF, 0x0035D6FF, Shader.TileMode.CLAMP));
+            fill.setShader(new LinearGradient(0, 0, 0, h, 0x665CB6FF, 0x005CB6FF, Shader.TileMode.CLAMP));
             canvas.drawPath(area, fill);
             Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
             stroke.setStyle(Paint.Style.STROKE);
@@ -2206,7 +2263,7 @@ public class MainActivity extends Activity {
                 Paint ok = new Paint(Paint.ANTI_ALIAS_FLAG);
                 ok.setStyle(Paint.Style.STROKE);
                 ok.setStrokeWidth(dp(3));
-                ok.setColor(0xFF66D88A);
+                ok.setColor(0xFF6FE3A8);
                 ok.setStrokeCap(Paint.Cap.ROUND);
                 Path path = new Path();
                 path.moveTo(cx - r * 0.45f, cy);
@@ -6528,10 +6585,10 @@ public class MainActivity extends Activity {
             nameT.setTextColor(TEXT_MAIN);
             infoCol.addView(nameT);
             int stColor = COL_HINT;
-            if (s.state.startsWith("已是最新") || s.state.equals("已下载")) stColor = 0xFF66D88A;
-            else if (s.state.startsWith("待下载") || s.state.startsWith("发现新版") || s.state.equals("下载中")) stColor = 0xFFFFB74D;
+            if (s.state.startsWith("已是最新") || s.state.equals("已下载")) stColor = 0xFF6FE3A8;
+            else if (s.state.startsWith("待下载") || s.state.startsWith("发现新版") || s.state.equals("下载中")) stColor = 0xFFFFCC7A;
             else if (s.state.equals("检查中")) stColor = COL_ACCENT;
-            else if (s.state.startsWith("失败") || s.state.startsWith("网络失败")) stColor = 0xFFFF7A7A;
+            else if (s.state.startsWith("失败") || s.state.startsWith("网络失败")) stColor = 0xFFFF8C8C;
             TextView stateT = new TextView(this);
             stateT.setText("● " + s.state + (s.error.isEmpty() ? "" : "（" + s.error + "）")
                     + (s.assetName.isEmpty() ? "" : " · " + s.assetName

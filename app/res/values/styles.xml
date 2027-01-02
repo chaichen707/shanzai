@@ -6,8 +6,9 @@
         <item name="android:statusBarColor">#0B0F1A</item>
         <item name="android:navigationBarColor">#0B0F1A</item>
         <item name="android:windowBackground">#0B0F1A</item>
-        <item name="android:colorAccent">#3B82F6</item>
-        <item name="android:colorControlActivated">#3B82F6</item>
+        <!-- v4.2 亮蓝主色（背景三项保持 #0B0F1A，不动黑边根治成果） -->
+        <item name="android:colorAccent">#4DA3FF</item>
+        <item name="android:colorControlActivated">#4DA3FF</item>
         <!-- 深色状态栏背景必须配浅色图标 -->
         <item name="android:windowLightStatusBar">false</item>
     </style>
