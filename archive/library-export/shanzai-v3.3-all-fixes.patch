@@ -1,0 +1,1099 @@
+From 83c441a5fb5ad7b35afd6928e2c89528f8f3d44a Mon Sep 17 00:00:00 2001
+From: workbuddy-agent <workbuddy-agent@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:00:15 +0800
+Subject: [PATCH 1/3] =?UTF-8?q?feat:=20=E5=80=99=E9=80=89=E5=B9=B6?=
+ =?UTF-8?q?=E5=8F=91=20probe=20+=20=E6=8C=89=E6=96=87=E4=BB=B6=E5=90=8D?=
+ =?UTF-8?q?=E5=8E=BB=E9=87=8D=20+=20session=20=E7=89=88=E6=9C=AC=E5=A4=B4?=
+ =?UTF-8?q?=20(Issue=20#6/#7/#8)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+基于 v3.3 (dc81a96) 重新适配：
+- #6：前 20 个候选由串行 probe 改为 4 路并发，减少「解析 → 展示」等待
+- #7：addCandidate 按规范化文件名二次去重，同一文件多镜像形态只保留一个候选
+- #8：session.txt 增加 SHANZAI_SESSION_V2 版本头，旧版（2.8/2.9）无版本头文件仍按 V1 兼容读取
+- 验证：aapt2 + javac + d8 + apksigner 全链路构建通过
+
+Closes #6
+Closes #7
+Closes #8
+---
+ .../com/qwen/ghdownloader/MainActivity.java   | 45 ++++++++++++++++---
+ 1 file changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index 6206684..93043ff 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -2749,9 +2749,14 @@ public class MainActivity extends Activity {
+ 
+     private File sessionFile() { return new File(getFilesDir(), "session.txt"); }
+ 
++    /** Issue #8：session.txt 版本头。带版本号后未来加列可安全扩展；旧版（2.8/2.9）无版本头的
++     *  文件仍按 V1 兼容读取（见 loadSession）。 */
++    private static final String SESSION_HEADER = "SHANZAI_SESSION_V2";
++
+     private synchronized void saveSession() {
+         try {
+             StringBuilder sb = new StringBuilder();
++            sb.append(SESSION_HEADER).append('\n');
+             sb.append(sessionThreads).append('\t').append(sessionMirrorOn ? 1 : 0).append('\t')
+                     .append(sessionMirrorPrefix).append('\t').append(sessionLimit).append('\n');
+             for (Task t : tasks) {
+@@ -2791,6 +2796,10 @@ public class MainActivity extends Activity {
+             BufferedReader r = new BufferedReader(new FileReader(f));
+             String header = r.readLine();
+             if (header == null) { r.close(); return false; }
++            if (SESSION_HEADER.equals(header)) {   // Issue #8：带版本头的新格式，跳到真正的 header 行
++                header = r.readLine();
++                if (header == null) { r.close(); return false; }
++            }
+             String[] h = header.split("\t");
+             sessionThreads = Integer.parseInt(h[0]);
+             sessionMirrorOn = h.length > 1 && "1".equals(h[1]);
+@@ -3082,12 +3091,29 @@ public class MainActivity extends Activity {
+                         addCandidate(found, input, null);
+                         appendLog("未发现文件链接，已把输入链接本身作为候选。");
+                     }
+-                    int probed = 0;
++                    // Issue #6：前 20 个候选由串行 probe 改为 4 路并发，减少「解析 → 展示」等待。
++                    // 每个候选只被一个工作线程写 size，probe 内部已捕获异常返回 null，故无跨线程写冲突。
++                    List<Candidate> toProbe = new ArrayList<>();
+                     for (Candidate c : found.values()) {
+-                        if (probed >= 20) break;
+-                        SourceInfo si = probe(c.url);
+-                        if (si != null && si.length > 0) c.size = si.length;
+-                        probed++;
++                        if (toProbe.size() >= 20) break;
++                        toProbe.add(c);
++                    }
++                    ExecutorService probePool = Executors.newFixedThreadPool(Math.min(4, Math.max(1, toProbe.size())));
++                    try {
++                        List<Future<?>> probeFutures = new ArrayList<>();
++                        for (final Candidate c : toProbe) {
++                            probeFutures.add(probePool.submit(new Runnable() {
++                                @Override public void run() {
++                                    SourceInfo si = probe(c.url);
++                                    if (si != null && si.length > 0) c.size = si.length;
++                                }
++                            }));
++                        }
++                        for (Future<?> f : probeFutures) {
++                            try { f.get(); } catch (Exception ignored) {}
++                        }
++                    } finally {
++                        probePool.shutdown();
+                     }
+                     final List<Candidate> foundList = new ArrayList<>(found.values());
+                     ui.post(new Runnable() {
+@@ -3155,7 +3181,14 @@ public class MainActivity extends Activity {
+     private void addCandidate(LinkedHashMap<String, Candidate> found, String url, String name) {
+         if (found.containsKey(url)) return;
+         if (found.size() >= 300) return;
+-        found.put(url, new Candidate(url, name != null ? name : nameFromUrl(url), -1));
++        String nm = name != null ? name : nameFromUrl(url);
++        nm = sanitizeName(nm);   // 规范化文件名，保证按名去重时口径一致
++        // Issue #7：同一文件会以多种链接形态出现（/releases/download/ 与 expanded_assets、
++        // 镜像变体、codeload 源码包等），仅 URL 不同但文件名相同，按文件名二次去重，保留先出现者
++        for (Candidate c : found.values()) {
++            if (c.name.equals(nm)) return;
++        }
++        found.put(url, new Candidate(url, nm, -1));
+     }
+ 
+     /** 候选行文本：文件名 + 大小 + 扩展名徽标（徽标带底色，一眼分清类型） */
+-- 
+2.43.0
+
+
+From caba4183848d7d0b4695cee08ac99eb2e4f85e2f Mon Sep 17 00:00:00 2001
+From: workbuddy-agent <workbuddy-agent@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:09:51 +0800
+Subject: [PATCH 2/3] =?UTF-8?q?fix:=20=E4=BF=AE=E5=A4=8D=E8=87=AA=E5=8A=A8?=
+ =?UTF-8?q?=E6=9B=B4=E6=96=B0=E6=A0=A1=E9=AA=8C=E7=BB=95=E8=BF=87=E3=80=81?=
+ =?UTF-8?q?=E8=AE=A2=E9=98=85=E6=94=B9=E9=93=BE=E4=B8=8D=E9=87=8D=E7=BD=AE?=
+ =?UTF-8?q?=E7=AD=89=206=20=E9=A1=B9=E7=BC=BA=E9=99=B7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- P0 自动更新完整性校验绕过：pendingUpdateAssetName 用 API 原始资产名，
+  Task.name 经 sanitizeName 清洗；名称含 '+' 等字符时 finalizeTask 的
+  verifyUpdateApk 与 SHA-256 校验被静默跳过。统一全链路名称规范化口径
+- sanitizeName 使用 URLDecoder 把文件名中的 '+' 误解码为空格，先转义 '+'
+- P1 订阅编辑改链接后基线不重置：先覆盖 s.url 再比较导致 URL 变更恒为 false，
+  改为保存 oldUrl 后比较
+- P1 checkRangeStart 对缺少/无法解析 Content-Range 的 206 响应静默放行，
+  改为严格校验区间起点，防止错位数据写入文件
+- P2 noteValidators 与 clearValidators 锁对象不一致导致 ETag 并发写回，
+  统一为 Task 实例锁并新增 mergeValidators
+- P2 saveTextToDownloads 失败残留 IS_PENDING 条目与未关闭流；
+  publishToDownloads 的 lastPublishedName 改为实际 uniqueName
+- 抽取 TransferUtils 纯 Java 工具类，新增 verify/BugFixTest.java 14 条 JVM 断言
+- 验证：aapt2+javac+d8+apksigner 构建通过，bash verify/run_bugfix_tests.sh 14/14 通过
+---
+ .../com/qwen/ghdownloader/MainActivity.java   | 115 ++++++++----------
+ .../com/qwen/ghdownloader/TransferUtils.java  |  60 +++++++++
+ verify/BugFixTest.java                        |  88 ++++++++++++++
+ verify/run_bugfix_tests.sh                    |  16 +++
+ 4 files changed, 216 insertions(+), 63 deletions(-)
+ create mode 100644 app/src/com/qwen/ghdownloader/TransferUtils.java
+ create mode 100644 verify/BugFixTest.java
+ create mode 100755 verify/run_bugfix_tests.sh
+
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index 93043ff..e407e1a 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -416,6 +416,11 @@ public class MainActivity extends Activity {
+         synchronized void clearValidators() {
+             finalUrl = ""; etag = ""; lastModified = "";
+         }
++        /** 与 clearValidators 使用同一把实例锁，避免分块线程清空校验头后被并发写回 */
++        synchronized void mergeValidators(String et, String lm) {
++            if (et != null && !et.trim().isEmpty() && etag.isEmpty()) etag = et.trim();
++            if (lm != null && !lm.trim().isEmpty() && lastModified.isEmpty()) lastModified = lm.trim();
++        }
+         synchronized int bumpConnFail() { return ++connFailCount; }
+         int chunks() { return pos.length; }
+         long start(int i) { return i * size / pos.length; }
+@@ -2461,19 +2466,38 @@ public class MainActivity extends Activity {
+                 values.put(MediaStore.Downloads.IS_PENDING, 1);
+                 Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                 if (uri == null) return false;
+-                OutputStream out = getContentResolver().openOutputStream(uri);
+-                out.write(data);
+-                out.close();
+-                values.clear();
+-                values.put(MediaStore.Downloads.IS_PENDING, 0);
+-                getContentResolver().update(uri, values, null, null);
+-                return true;
++                boolean ok = false;
++                try {
++                    OutputStream out = getContentResolver().openOutputStream(uri);
++                    if (out == null) throw new java.io.IOException("无法打开日志输出流");
++                    try {
++                        out.write(data);
++                        out.flush();
++                    } finally {
++                        try { out.close(); } catch (Exception ignored) {}
++                    }
++                    values.clear();
++                    values.put(MediaStore.Downloads.IS_PENDING, 0);
++                    if (getContentResolver().update(uri, values, null, null) <= 0) {
++                        throw new java.io.IOException("无法提交日志下载条目");
++                    }
++                    ok = true;
++                    return true;
++                } finally {
++                    if (!ok) {
++                        try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
++                    }
++                }
+             } else {
+                 File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                 if (!dir.exists()) dir.mkdirs();
+                 FileOutputStream out = new FileOutputStream(new File(dir, name));
+-                out.write(data);
+-                out.close();
++                try {
++                    out.write(data);
++                    out.flush();
++                } finally {
++                    try { out.close(); } catch (Exception ignored) {}
++                }
+                 return true;
+             }
+         } catch (Exception e) {
+@@ -2937,28 +2961,7 @@ public class MainActivity extends Activity {
+                 || host.contains("codeload.github.com");
+     }
+ 
+-    private static String sanitizeName(String raw) {
+-        if (raw == null || raw.isEmpty()) return "download.bin";
+-        String s = raw;
+-        try { s = URLDecoder.decode(s, "UTF-8"); } catch (Exception ignored) {}
+-        s = s.replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001F]", "_");
+-        while (s.startsWith(".")) s = s.substring(1);
+-        while (s.endsWith(".") || s.endsWith(" ")) {
+-            s = s.substring(0, Math.max(0, s.length() - 1));
+-        }
+-        if (s.isEmpty()) return "download.bin";
+-        if (s.length() > 120) {
+-            int dot = s.lastIndexOf('.');
+-            if (dot > 0 && s.length() - dot <= 10) {
+-                int keepHead = 120 - (s.length() - dot);
+-                if (keepHead > 0) s = s.substring(0, keepHead) + s.substring(dot);
+-                else s = s.substring(0, 120);
+-            } else {
+-                s = s.substring(0, 120);
+-            }
+-        }
+-        return s;
+-    }
++    private static String sanitizeName(String raw) { return TransferUtils.sanitizeName(raw); }
+ 
+     private static String nameFromUrl(String url) {
+         try {
+@@ -4151,7 +4154,7 @@ public class MainActivity extends Activity {
+                 }
+                 long expected = -1;
+                 if (code == 206) {
+-                    checkRangeStart(conn, pos);
++                    checkRangeStart(conn, pos, code);
+                     long total = parseContentRangeTotal(conn);
+                     if (total > 0) expected = total;
+                 } else {
+@@ -4284,7 +4287,7 @@ public class MainActivity extends Activity {
+                         checkFatalHttp(code);
+                         throw new IOException("HTTP " + code);
+                     }
+-                    checkRangeStart(conn, from);
++                    checkRangeStart(conn, from, code);
+                     noteValidators(t, conn);
+                     InputStream in = conn.getInputStream();
+                     long got = 0;
+@@ -4372,8 +4375,9 @@ public class MainActivity extends Activity {
+         if (Build.VERSION.SDK_INT >= 29) {
+             Uri uri = null;
+             try {
++                String finalName = uniqueName(name);
+                 ContentValues values = new ContentValues();
+-                values.put(MediaStore.Downloads.DISPLAY_NAME, uniqueName(name));
++                values.put(MediaStore.Downloads.DISPLAY_NAME, finalName);
+                 values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                 values.put(MediaStore.Downloads.IS_PENDING, 1);
+                 uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+@@ -4396,7 +4400,7 @@ public class MainActivity extends Activity {
+                 if (rows <= 0) throw new IOException("无法提交下载目录条目");
+                 lastPublishedUri = uri;
+                 lastPublishedFile = null;
+-                lastPublishedName = name;
++                lastPublishedName = finalName;   // 与实际 MediaStore.Downloads.DISPLAY_NAME 一致
+                 uri = null;   // 提交成功，不在 finally 里删除
+             } finally {
+                 if (uri != null) {
+@@ -4594,7 +4598,7 @@ public class MainActivity extends Activity {
+         UpdateInfo info = new UpdateInfo();
+         info.tag = tag;
+         info.versionCode = vc;
+-        info.assetName = best.name;
++        info.assetName = sanitizeName(best.name);   // 与 Task.name 统一口径，确保后续签名/SHA-256 校验不会被名称差异绕过
+         info.url = best.url;
+         info.size = best.size;
+         String dg = lower(best.digest);
+@@ -4690,7 +4694,7 @@ public class MainActivity extends Activity {
+     /** 主线程：确认当前没有在进行别的操作后，把新版本 APK 交给内置下载流程 */
+     private void onUpdateFound(final UpdateInfo info) {
+         if (isFinishing() || isDestroyed()) return;
+-        String badKey = (info.tag == null ? "" : info.tag) + "|" + info.assetName;
++        String badKey = (info.tag == null ? "" : info.tag) + "|" + sanitizeName(info.assetName);
+         if (badKey.equals(prefs().getString("update_bad_asset", ""))) {
+             updateSkip("该版本安装包上次校验未通过，已跳过（" + info.tag + "）");
+             return;
+@@ -4743,7 +4747,7 @@ public class MainActivity extends Activity {
+             if (onlyMine && mine != null) {
+                 appendLog("自动更新：继续上次未完成的新版本下载");
+                 setStatus("自动更新：继续上次未完成的新版本下载");
+-                pendingUpdateAssetName = info.assetName;
++                pendingUpdateAssetName = sanitizeName(info.assetName);
+                 pendingUpdateSha256 = info.sha256;
+                 pendingUpdateTag = info.tag;
+                 pendingUpdateInstall = true;
+@@ -4786,7 +4790,7 @@ public class MainActivity extends Activity {
+             urlInput.setText("");
+         }
+         autoFilledInput = null;
+-        pendingUpdateAssetName = info.assetName;
++        pendingUpdateAssetName = sanitizeName(info.assetName);
+         pendingUpdateSha256 = info.sha256;
+         pendingUpdateTag = info.tag;
+         pendingUpdateInstall = true;
+@@ -4794,7 +4798,7 @@ public class MainActivity extends Activity {
+         candidates.clear();
+         checkBoxes.clear();
+         resultList.removeAllViews();
+-        candidates.add(new Candidate(info.url, info.assetName, info.size));
++        candidates.add(new Candidate(info.url, pendingUpdateAssetName, info.size));
+         showCandidates();
+         appendLog("自动更新：开始下载 " + info.assetName + "（vc" + info.versionCode + "）");
+         autoStartingUpdate = true;
+@@ -5653,10 +5657,11 @@ public class MainActivity extends Activity {
+                         final boolean isNew = editing == null;
+                         if (isNew) subscriptions.add(s);
+                         s.name = name;
++                        String oldUrl = s.url;   // 必须在覆盖前保存旧链接，否则下方 URL 变更判断恒为 false
+                         s.url = url;
+                         String newRules = rulesE.getText().toString().trim();
+                         // P1-6：修改链接或匹配规则后重置旧基线与待提交快照，避免继续用旧资产名发布
+-                        if (!isNew && (!url.equals(s.url) || !newRules.equals(s.matchRules))) {
++                        if (!isNew && (!url.equals(oldUrl) || !newRules.equals(s.matchRules))) {
+                             s.assetName = ""; s.assetUrl = ""; s.tag = "";
+                             s.etag = ""; s.lastModified = ""; s.length = -1; s.sha256 = "";
+                             s.localPath = ""; s.lastDownloadName = ""; s.lastDownloadPath = "";
+@@ -5731,16 +5736,11 @@ public class MainActivity extends Activity {
+         if (!done) appendLog("警告：分块线程等待超时，已放弃该分块数据: " + t.name);
+     }
+ 
+-    /** 记录服务端 ETag / Last-Modified（第一批只记录，用于续传比对与问题排查） */
+-    private static synchronized void noteValidators(Task t, HttpURLConnection c) {
++    /** 记录服务端 ETag / Last-Modified（与 clearValidators 共用 Task 实例锁，避免并发写回） */
++    private static void noteValidators(Task t, HttpURLConnection c) {
+         try {
+-            if (t.etag == null) t.etag = "";
+-            if (t.lastModified == null) t.lastModified = "";
+-            String et = c.getHeaderField("ETag");
+-            if (et != null && et.trim().length() > 0 && t.etag.length() == 0) t.etag = et.trim();
+-            String lm = c.getHeaderField("Last-Modified");
+-            if (lm != null && lm.trim().length() > 0 && t.lastModified.length() == 0) {
+-                t.lastModified = lm.trim();
++            synchronized (t) {
++                t.mergeValidators(c.getHeaderField("ETag"), c.getHeaderField("Last-Modified"));
+             }
+         } catch (Exception ignored) {}
+     }
+@@ -5759,19 +5759,8 @@ public class MainActivity extends Activity {
+     }
+ 
+     /** 校验 206 响应的 Content-Range 起点与请求一致，防止把错位数据写进文件 */
+-    private static void checkRangeStart(HttpURLConnection c, long expectedStart) throws IOException {
+-        try {
+-            String cr = c.getHeaderField("Content-Range");
+-            if (cr == null) return;
+-            String v = cr.trim();
+-            if (v.toLowerCase(Locale.ROOT).startsWith("bytes ")) v = v.substring(6).trim();
+-            int dash = v.indexOf('-');
+-            if (dash <= 0) return;
+-            long s = Long.parseLong(v.substring(0, dash).trim());
+-            if (s != expectedStart) {
+-                throw new IOException("服务器返回区间起点不符：请求 " + expectedStart + "，实际 " + s);
+-            }
+-        } catch (NumberFormatException ignored) {}
++    private static void checkRangeStart(HttpURLConnection c, long expectedStart, int code) throws IOException {
++        TransferUtils.checkRangeStart(c, expectedStart, code);
+     }
+ 
+     /** 统一成功出口：长度校验 → 发布 → 清理；任何校验不通过都抛异常，绝不标记成功、不写历史 */
+diff --git a/app/src/com/qwen/ghdownloader/TransferUtils.java b/app/src/com/qwen/ghdownloader/TransferUtils.java
+new file mode 100644
+index 0000000..5e8efcd
+--- /dev/null
++++ b/app/src/com/qwen/ghdownloader/TransferUtils.java
+@@ -0,0 +1,60 @@
++package com.qwen.ghdownloader;
++
++import java.io.IOException;
++import java.net.HttpURLConnection;
++import java.net.URLDecoder;
++import java.util.Locale;
++
++/**
++ * 纯 Java 传输层工具：不依赖 Android 运行时，便于 JVM 单元测试直接覆盖。
++ * MainActivity 中的文件名规范化与 HTTP 206 区间校验统一委托到此。
++ */
++public final class TransferUtils {
++    private TransferUtils() {}
++
++    /** 规范化下载文件名：保留字面 '+'，解码 %XX，清洗非法路径字符并限制长度 */
++    public static String sanitizeName(String raw) {
++        if (raw == null || raw.isEmpty()) return "download.bin";
++        String s = raw;
++        // 先转义字面 '+'，避免 URLDecoder 按表单规则把文件名中的 '+' 误解码成空格
++        try { s = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8"); } catch (Exception ignored) {}
++        s = s.replaceAll("[\\\\/:*?\"<>|\u0000-\u001F]", "_");
++        while (s.startsWith(".")) s = s.substring(1);
++        while (s.endsWith(".") || s.endsWith(" ")) {
++            s = s.substring(0, Math.max(0, s.length() - 1));
++        }
++        if (s.isEmpty()) return "download.bin";
++        if (s.length() > 120) {
++            int dot = s.lastIndexOf('.');
++            if (dot > 0 && s.length() - dot <= 10) {
++                int keepHead = 120 - (s.length() - dot);
++                if (keepHead > 0) s = s.substring(0, keepHead) + s.substring(dot);
++                else s = s.substring(0, 120);
++            } else {
++                s = s.substring(0, 120);
++            }
++        }
++        return s;
++    }
++
++    /** 校验 206 响应的 Content-Range 起点与请求一致，防止把错位数据写进文件 */
++    public static void checkRangeStart(HttpURLConnection c, long expectedStart, int code) throws IOException {
++        String cr = c.getHeaderField("Content-Range");
++        if (code == 206 && (cr == null || cr.trim().isEmpty())) {
++            throw new IOException("206 响应缺少 Content-Range 头，无法确认数据区间起点");
++        }
++        if (cr == null) return;
++        try {
++            String v = cr.trim();
++            if (v.toLowerCase(Locale.ROOT).startsWith("bytes ")) v = v.substring(6).trim();
++            int dash = v.indexOf('-');
++            if (dash <= 0) throw new IOException("无法解析 Content-Range 起点: " + cr);
++            long s = Long.parseLong(v.substring(0, dash).trim());
++            if (s != expectedStart) {
++                throw new IOException("服务器返回区间起点不符：请求 " + expectedStart + "，实际 " + s);
++            }
++        } catch (NumberFormatException e) {
++            throw new IOException("无法解析 Content-Range 起点: " + cr, e);
++        }
++    }
++}
+diff --git a/verify/BugFixTest.java b/verify/BugFixTest.java
+new file mode 100644
+index 0000000..38f29d3
+--- /dev/null
++++ b/verify/BugFixTest.java
+@@ -0,0 +1,88 @@
++import com.qwen.ghdownloader.TransferUtils;
++import com.sun.net.httpserver.HttpExchange;
++import com.sun.net.httpserver.HttpHandler;
++import com.sun.net.httpserver.HttpServer;
++
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.InetSocketAddress;
++import java.util.HashMap;
++import java.util.Map;
++
++/** v3.3 新发现缺陷的 JVM 回归测试：文件名 '+' 规范化与 HTTP 206 区间校验 */
++public class BugFixTest {
++    private static int passed = 0;
++
++    private static void eq(String got, String want, String label) {
++        if (!want.equals(got)) {
++            throw new AssertionError(label + ": expected <" + want + "> but got <" + got + ">");
++        }
++        passed++;
++    }
++
++    private static void ok(boolean cond, String label) {
++        if (!cond) throw new AssertionError(label);
++        passed++;
++    }
++
++    private static void expectInvalidRange(final int code, final String cr, final long start,
++                                           final boolean shouldThrow, final String label) throws Exception {
++        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        server.createContext("/r", new HttpHandler() {
++            @Override public void handle(HttpExchange ex) throws IOException {
++                if (cr != null) ex.getResponseHeaders().set("Content-Range", cr);
++                byte[] body = "0123456789".getBytes("UTF-8");
++                ex.sendResponseHeaders(code, body.length);
++                OutputStream out = ex.getResponseBody();
++                out.write(body);
++                out.close();
++            }
++        });
++        server.start();
++        try {
++            HttpURLConnection c = (HttpURLConnection) new java.net.URL(
++                    "http://127.0.0.1:" + server.getAddress().getPort() + "/r").openConnection();
++            try {
++                c.getResponseCode();
++                boolean threw = false;
++                try {
++                    TransferUtils.checkRangeStart(c, start, code);
++                } catch (IOException e) {
++                    threw = true;
++                }
++                ok(threw == shouldThrow, label + " (threw=" + threw + ", want=" + shouldThrow + ")");
++            } finally {
++                c.disconnect();
++            }
++        } finally {
++            server.stop(0);
++        }
++    }
++
++    public static void main(String[] args) throws Exception {
++        // Bug 1: sanitizeName 不得把文件名中的 '+' 变成空格（否则自动更新校验名与 Task.name 不一致）
++        eq(TransferUtils.sanitizeName("Shanzai+Pro-v3.3-vc34.apk"),
++                "Shanzai+Pro-v3.3-vc34.apk", "plus preserved");
++        eq(TransferUtils.sanitizeName("app%20name+v2.zip"),
++                "app name+v2.zip", "percent decode keeps plus");
++        eq(TransferUtils.sanitizeName("Shanzai-3.3-vc34.apk"),
++                "Shanzai-3.3-vc34.apk", "normal apk name");
++        eq(TransferUtils.sanitizeName("a/b:c*.apk"), "a_b_c_.apk", "illegal chars replaced");
++        eq(TransferUtils.sanitizeName("..hidden.apk"), "hidden.apk", "leading dots stripped");
++        eq(TransferUtils.sanitizeName(""), "download.bin", "empty name fallback");
++        eq(TransferUtils.sanitizeName(null), "download.bin", "null name fallback");
++        String longName = TransferUtils.sanitizeName(new String(new char[200]).replace('\0', 'a') + ".apk");
++        ok(longName.length() <= 120 && longName.endsWith(".apk"), "long name keeps extension <=120");
++
++        // Bug 3: 206 必须带可解析且起点匹配的 Content-Range
++        expectInvalidRange(206, "bytes 100-199/1000", 100, false, "valid 206 range");
++        expectInvalidRange(206, "bytes 0-99/1000", 100, true, "mismatched 206 range start");
++        expectInvalidRange(206, null, 100, true, "206 without Content-Range");
++        expectInvalidRange(206, "not-a-range", 100, true, "206 with unparseable Content-Range");
++        expectInvalidRange(200, null, 100, false, "200 without Content-Range allowed");
++        expectInvalidRange(206, "bytes 100-199/*", 100, false, "206 with unknown total allowed");
++
++        System.out.println("BUGFIX_TEST_OK: " + passed + " assertions passed");
++    }
++}
+diff --git a/verify/run_bugfix_tests.sh b/verify/run_bugfix_tests.sh
+new file mode 100755
+index 0000000..3262b2f
+--- /dev/null
++++ b/verify/run_bugfix_tests.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++# 无需 Android 模拟器的 JVM 回归测试：验证 TransferUtils 纯逻辑
++set -euo pipefail
++ROOT="$(cd "$(dirname "$0")/.." && pwd)"
++SDK="${ANDROID_HOME:-/root/android-sdk}"
++BT="$SDK/build-tools/34.0.0"
++AJAR="$SDK/platforms/android-34/android.jar"
++OUT="${TMPDIR:-/tmp}/shanzai-bugfix-test"
++mkdir -p "$OUT/gen" "$OUT/classes"
++cd "$ROOT/app"
++"$BT/aapt2" compile --dir res -o "$OUT/res.zip"
++"$BT/aapt2" link -o "$OUT/base.apk" -I "$AJAR" \
++  --manifest AndroidManifest.xml --java "$OUT/gen" "$OUT/res.zip" --auto-add-overlay
++javac -encoding UTF-8 -cp "$AJAR" -d "$OUT/classes" \
++  $(find src "$OUT/gen" -name '*.java') "$ROOT/verify/BugFixTest.java"
++java -cp "$OUT/classes:$AJAR" BugFixTest
+-- 
+2.43.0
+
+
+From 5cc7564d564c6bea41177d908db479d57f7fb3e2 Mon Sep 17 00:00:00 2001
+From: workbuddy-agent <workbuddy-agent@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:56:34 +0800
+Subject: [PATCH 3/3] =?UTF-8?q?fix:=20=E8=AE=A2=E9=98=85=E4=B8=8B=E8=BD=BD?=
+ =?UTF-8?q?=E5=AE=8C=E6=95=B4=E6=80=A7=E4=B8=8E=E8=A7=A3=E6=9E=90=E9=93=BE?=
+ =?UTF-8?q?=E8=B7=AF=E7=BC=BA=E9=99=B7=EF=BC=88=E9=95=BF=E5=BA=A6/SHA-256?=
+ =?UTF-8?q?=20=E6=A0=A1=E9=AA=8C=E3=80=81=E5=9F=BA=E7=BA=BF=E7=A8=B3?=
+ =?UTF-8?q?=E5=AE=9A=E3=80=81=E6=89=B9=E9=87=8F=E8=A7=A3=E6=9E=90=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+订阅下载完整性：
+- 下载后校验长度：拒绝空文件；API/探测长度或响应头 Content-Length 已知时必须与
+  实际字节数一致，避免截断/错误页被发布并写成基线（0 字节此前会让订阅永久卡在「已是最新」）
+- GitHub Release API 的 digest 纳入订阅校验（pendingDigest 持久化），不一致不发布
+- 「内容未变不重复下载」必须确认本地副本仍存在且长度一致，否则重新发布到下载目录
+- 直链订阅基线保存用户配置的稳定链接，不再写入带时效签名的重定向 finalUrl
+  （此前每次检查都判为有新版并整包重下，文件名还会取到签名路径随机段）
+- 订阅资产名统一 sanitizeName 口径，修复长/含特殊字符资产名每次检查误判有新版
+- 本地副本缺失/损坏时不再停留在「已是最新」，自动重新获取
+- 临时目录在外部存储不可用时回退缓存目录
+
+startParse 解析链路：
+- 批量模式逐行复用 resolveLink 展开（含网页/GitHub release 页），单行失败不中断整批
+- 修复 #7 引入的回归：按文件名去重仅对带扩展名的真实文件名生效，且批量模式不按名合并，
+  避免 .../download?id=1 或同名不同版本链接被静默丢弃
+- 解析代次 parseGeneration：并发解析时丢弃过期结果，避免旧结果覆盖新候选
+- fetchText 按 Content-Type 拒绝二进制响应（无扩展名直链不再被当网页扫描，也不再泄漏流）
+- 页面超过 4MB 截断时记录日志；解析失败文案改用 rootMsg 避免 null
+
+验证：aapt2+javac+d8+apksigner 全链路构建通过；verify/run_bugfix_tests.sh 40 条断言通过
+---
+ .../com/qwen/ghdownloader/MainActivity.java   | 207 ++++++++++++++----
+ .../com/qwen/ghdownloader/TransferUtils.java  |  35 +++
+ verify/BugFixTest.java                        |  34 +++
+ 3 files changed, 230 insertions(+), 46 deletions(-)
+
+diff --git a/app/src/com/qwen/ghdownloader/MainActivity.java b/app/src/com/qwen/ghdownloader/MainActivity.java
+index e407e1a..3fedb72 100755
+--- a/app/src/com/qwen/ghdownloader/MainActivity.java
++++ b/app/src/com/qwen/ghdownloader/MainActivity.java
+@@ -161,12 +161,15 @@ public class MainActivity extends Activity {
+         String pendingName = "", pendingUrl = "", pendingTag = "";
+         String pendingEtag = "", pendingLm = "";
+         long pendingLen = -1;
++        String pendingDigest = "";         // 待提交版本的期望 SHA-256（GitHub API digest，可能为空）
+         volatile boolean busy = false;     // 同一订阅同时只跑一个检查/下载
+     }
+ 
+     private final List<Candidate> candidates = new ArrayList<>();
+     private final List<CheckBox> checkBoxes = new ArrayList<>();
+     private final Handler ui = new Handler(Looper.getMainLooper());
++    /** 解析代次：每次 startParse 自增，用于丢弃后发先至的过期解析结果 */
++    private volatile int parseGeneration = 0;
+ 
+     // 会话状态
+     private final List<Task> tasks = new ArrayList<>();
+@@ -2921,22 +2924,36 @@ public class MainActivity extends Activity {
+         throw new IOException("重定向次数过多");
+     }
+ 
++    /** 页面响应不是网页/文本时抛出，供 startParse 按二进制直链处理 */
++    private static class NonTextResponseException extends IOException {
++        NonTextResponseException(String msg) { super(msg); }
++    }
++
+     private String fetchText(String urlStr) throws IOException {
+         HttpURLConnection c = open(urlStr, null);
+         try {
+             int code = c.getResponseCode();
+             if (code != 200) throw new IOException("HTTP " + code);
++            String ct = headerOrEmpty(c, "Content-Type");
++            if (!TransferUtils.isTextualContentType(ct)) {
++                throw new NonTextResponseException("非文本响应(" + ct + ")，按二进制直链处理");
++            }
+             InputStream in = c.getInputStream();
+             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+             byte[] buf = new byte[16384];
+             int n;
+             long total = 0;
+-            while ((n = in.read(buf)) > 0) {
+-                bos.write(buf, 0, n);
+-                total += n;
+-                if (total > 4 * 1024 * 1024) break;
++            boolean truncated = false;
++            try {
++                while ((n = in.read(buf)) > 0) {
++                    bos.write(buf, 0, n);
++                    total += n;
++                    if (total > 4 * 1024 * 1024) { truncated = true; break; }
++                }
++            } finally {
++                try { in.close(); } catch (Exception ignored) {}
+             }
+-            in.close();
++            if (truncated) appendLog("页面超过 4MB，仅解析前 4MB: " + urlStr);
+             return bos.toString("UTF-8");
+         } finally {
+             c.disconnect();
+@@ -3053,6 +3070,7 @@ public class MainActivity extends Activity {
+         parseBtn.setEnabled(false);
+         setStatus("正在解析…");
+         appendLog("解析: " + (input.length() > 80 ? input.substring(0, 80) + "…" : input));
++        final int gen = ++parseGeneration;   // 解析代次：后发起的解析生效，过期结果不再回写
+ 
+         new Thread(new Runnable() {
+             @Override public void run() {
+@@ -3060,38 +3078,24 @@ public class MainActivity extends Activity {
+                     LinkedHashMap<String, Candidate> found = new LinkedHashMap<>();
+                     String[] lines = input.split("\n");
+                     if (lines.length > 1) {
++                        int valid = 0;
+                         for (String line : lines) {
+                             String l = line.trim();
+-                            if (l.startsWith("http://") || l.startsWith("https://")) {
+-                                addCandidate(found, l, null);
+-                            }
+-                        }
+-                        appendLog("批量模式：识别到 " + found.size() + " 个链接");
+-                    } else if (looksLikeFile(input)) {
+-                        addCandidate(found, input, null);
+-                    } else {
+-                        String html = fetchText(input);
+-                        String base = input;
+-                        Matcher m = Pattern.compile("href=\"([^\"]*releases/expanded_assets/[^\"]+)\"").matcher(html);
+-                        List<String> fragments = new ArrayList<>();
+-                        while (m.find()) fragments.add(absUrl(base, m.group(1)));
+-                        for (String frag : fragments) {
++                            if (!(l.startsWith("http://") || l.startsWith("https://"))) continue;
++                            valid++;
+                             try {
+-                                collectLinks(fetchText(frag), frag, found);
++                                resolveLink(l, found, true);
+                             } catch (Exception e) {
+-                                appendLog("附件列表获取失败: " + e.getMessage());
++                                appendLog("批量第 " + valid + " 项解析失败: " + rootMsg(e));
++                                addCandidate(found, l, null, false);
+                             }
+                         }
+-                        collectLinks(html, base, found);
+-                        Matcher rm = Pattern.compile("github\\.com/([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(input.split("[?#]")[0]);
+-                        if (rm.find()) {
+-                            String owner = rm.group(1), repo = rm.group(2);
+-                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/main", repo + "-main.zip");
+-                            addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/master", repo + "-master.zip");
+-                        }
++                        appendLog("批量模式：识别到 " + valid + " 个链接，得到 " + found.size() + " 个候选");
++                    } else {
++                        resolveLink(input, found, false);
+                     }
+                     if (found.isEmpty()) {
+-                        addCandidate(found, input, null);
++                        addCandidate(found, input, null, false);
+                         appendLog("未发现文件链接，已把输入链接本身作为候选。");
+                     }
+                     // Issue #6：前 20 个候选由串行 probe 改为 4 路并发，减少「解析 → 展示」等待。
+@@ -3121,6 +3125,7 @@ public class MainActivity extends Activity {
+                     final List<Candidate> foundList = new ArrayList<>(found.values());
+                     ui.post(new Runnable() {
+                         @Override public void run() {
++                            if (gen != parseGeneration) return;   // 已有更新的解析，丢弃过期结果
+                             candidates.clear();
+                             candidates.addAll(foundList);
+                             showCandidates();
+@@ -3128,18 +3133,66 @@ public class MainActivity extends Activity {
+                         }
+                     });
+                 } catch (final Exception e) {
+-                    setStatus("解析失败");
+-                    logThrowable("解析失败 (" + input + ")", e);
+-                    toast("解析失败: " + e.getMessage());
++                    if (gen == parseGeneration) {
++                        setStatus("解析失败");
++                        logThrowable("解析失败 (" + input + ")", e);
++                        toast("解析失败: " + rootMsg(e));
++                    }
+                 } finally {
+                     ui.post(new Runnable() {
+-                        @Override public void run() { parseBtn.setEnabled(true); }
++                        @Override public void run() {
++                            if (gen == parseGeneration) parseBtn.setEnabled(true);
++                        }
+                     });
+                 }
+             }
+         }).start();
+     }
+ 
++    /**
++     * 解析单个链接：文件直链直接入列；网页则抓取并展开其中的文件链接，仓库根页再补充源码包候选。
++     * batch=true 表示来自多行批量输入：用户显式给出的链接不按文件名合并，单行失败也不中断整批。
++     */
++    private void resolveLink(String link, LinkedHashMap<String, Candidate> found, boolean batch) throws IOException {
++        int before = found.size();
++        if (looksLikeFile(link)) {
++            addCandidate(found, link, null, !batch);
++            return;
++        }
++        try {
++            String html = fetchText(link);
++            String base = link;
++            Matcher m = Pattern.compile("href=\"([^\"]*releases/expanded_assets/[^\"]+)\"").matcher(html);
++            List<String> fragments = new ArrayList<>();
++            while (m.find()) fragments.add(absUrl(base, m.group(1)));
++            for (String frag : fragments) {
++                try {
++                    collectLinks(fetchText(frag), frag, found);
++                } catch (Exception e) {
++                    appendLog("附件列表获取失败: " + rootMsg(e));
++                }
++            }
++            collectLinks(html, base, found);
++            Matcher rm = Pattern.compile("github\\.com/([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(link.split("[?#]")[0]);
++            if (rm.find()) {
++                String owner = rm.group(1), repo = rm.group(2);
++                addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/main", repo + "-main.zip");
++                addCandidate(found, "https://codeload.github.com/" + owner + "/" + repo + "/zip/refs/heads/master", repo + "-master.zip");
++            }
++        } catch (NonTextResponseException e) {
++            // 无扩展名的二进制直链（Content-Type 非文本）：直接作为文件候选，不再把二进制内容当网页扫链接
++            addCandidate(found, link, null, !batch);
++            return;
++        } catch (IOException e) {
++            if (!batch) throw e;
++            appendLog("链接解析失败(" + link + "): " + rootMsg(e));
++        }
++        if (found.size() == before) {
++            // 没抓到任何文件：把原链接本身作为候选，避免候选为空
++            addCandidate(found, link, null, !batch);
++        }
++    }
++
+     private String absUrl(String base, String href) {
+         try {
+             return new URL(new URL(base), href.replace("&amp;", "&")).toString();
+@@ -3182,14 +3235,22 @@ public class MainActivity extends Activity {
+     }
+ 
+     private void addCandidate(LinkedHashMap<String, Candidate> found, String url, String name) {
++        addCandidate(found, url, name, true);
++    }
++
++    private void addCandidate(LinkedHashMap<String, Candidate> found, String url, String name, boolean dedupeByName) {
+         if (found.containsKey(url)) return;
+         if (found.size() >= 300) return;
+         String nm = name != null ? name : nameFromUrl(url);
+         nm = sanitizeName(nm);   // 规范化文件名，保证按名去重时口径一致
+         // Issue #7：同一文件会以多种链接形态出现（/releases/download/ 与 expanded_assets、
+-        // 镜像变体、codeload 源码包等），仅 URL 不同但文件名相同，按文件名二次去重，保留先出现者
+-        for (Candidate c : found.values()) {
+-            if (c.name.equals(nm)) return;
++        // 镜像变体、codeload 源码包等），仅 URL 不同但文件名相同，按文件名二次去重，保留先出现者。
++        // 仅对带扩展名的真实文件名按名去重：.../download?id=1 这类同名直链各自保留；
++        // 批量模式下用户显式粘贴的多个链接也不按文件名合并，避免静默丢链接。
++        if (dedupeByName && TransferUtils.hasFileExtension(nm)) {
++            for (Candidate c : found.values()) {
++                if (c.name.equals(nm)) return;
++            }
+         }
+         found.put(url, new Candidate(url, nm, -1));
+     }
+@@ -5024,6 +5085,7 @@ public class MainActivity extends Activity {
+                 s.pendingEtag = o.optString("pendingEtag", "");
+                 s.pendingLm = o.optString("pendingLm", "");
+                 s.pendingLen = o.optLong("pendingLen", -1);
++                s.pendingDigest = o.optString("pendingDigest", "");
+                 subscriptions.add(s);
+             }
+         } catch (Exception e) {
+@@ -5070,6 +5132,7 @@ public class MainActivity extends Activity {
+                 o.put("pendingEtag", s.pendingEtag);
+                 o.put("pendingLm", s.pendingLm);
+                 o.put("pendingLen", s.pendingLen);
++                o.put("pendingDigest", s.pendingDigest);
+                 arr.put(o);
+             }
+             out = new FileOutputStream(tmp);
+@@ -5183,7 +5246,7 @@ public class MainActivity extends Activity {
+             s.lastCheck = System.currentTimeMillis();
+             String url = s.url.trim();
+             ReleaseLink rl = parseSubLink(url);
+-            String newTag = "", newName = "", newUrl = "", newEtag = "", newLm = "";
++            String newTag = "", newName = "", newUrl = "", newEtag = "", newLm = "", newDigest = "";
+             long newLen = -1;
+             StringBuilder note = new StringBuilder();
+             if (rl != null) {
+@@ -5192,16 +5255,20 @@ public class MainActivity extends Activity {
+                 newTag = tagOut[0] == null ? "" : tagOut[0];
+                 ReleaseAsset a = matchSubAsset(assets, s.matchRules, note);
+                 if (a == null) throw new IOException(note.toString());
+-                newName = a.name;
++                // 与基线统一走 sanitizeName 口径，否则资产名含被清洗字符/超长时每次检查都误判为「有新版」
++                newName = sanitizeName(a.name);
+                 newUrl = a.url;
+                 newLen = a.size;
++                newDigest = a.digest;
+             } else {
+                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                     throw new IOException("链接需以 http:// 或 https:// 开头");
+                 }
+                 SourceInfo si = probe(url);
+                 if (si == null) throw new IOException("探测失败（网络不可达或链接无效）");
+-                newUrl = si.finalUrl.isEmpty() ? url : si.finalUrl;
++                // 基线必须保存用户配置的稳定链接：si.finalUrl 是重定向后的 CDN 签名地址，带时效，
++                // 存进基线会导致每次检查都比出"新版本"并整包重下，且文件名会取到签名路径里的随机段
++                newUrl = url;
+                 newEtag = si.etag;
+                 newLm = si.lastModified;
+                 newLen = si.length;
+@@ -5211,7 +5278,10 @@ public class MainActivity extends Activity {
+                     + "，资产=" + newName + (note.length() > 0 ? "（" + note + "）" : ""));
+ 
+             boolean hasBaseline = s.assetName != null && !s.assetName.isEmpty();
+-            boolean changed = !hasBaseline
++            // 本地副本被删除/损坏时不能停在「已是最新」：视同需要重新获取，下载后自动补回下载目录
++            boolean localMissing = hasBaseline
++                    && (s.localPath == null || s.localPath.isEmpty() || !hasLocalCopy(s.localPath, s.length));
++            boolean changed = !hasBaseline || localMissing
+                     || subDiffers(newTag, s.tag) || subDiffers(newName, s.assetName) || subDiffers(newUrl, s.assetUrl)
+                     || subDiffers(newEtag, s.etag) || subDiffers(newLm, s.lastModified)
+                     || (newLen > 0 && s.length > 0 && newLen != s.length);
+@@ -5222,12 +5292,13 @@ public class MainActivity extends Activity {
+                 return;
+             }
+             // P0-1：发现新版先写待提交快照，下载成功（或确认内容一致）后才提交正式基线
+-            s.pendingName = sanitizeName(newName);
++            s.pendingName = newName;
+             s.pendingUrl = newUrl;
+             s.pendingTag = newTag;
+             s.pendingEtag = newEtag;
+             s.pendingLm = newLm;
+             s.pendingLen = newLen;
++            s.pendingDigest = newDigest;
+             if (hasBaseline) {
+                 appendLog("订阅[" + s.name + "] 发现新版本："
+                         + (s.tag.equals(newTag) ? newName : s.tag + " → " + newTag + " / " + newName));
+@@ -5253,6 +5324,7 @@ public class MainActivity extends Activity {
+     private void clearSubPending(Subscription s) {
+         s.pendingName = ""; s.pendingUrl = ""; s.pendingTag = "";
+         s.pendingEtag = ""; s.pendingLm = ""; s.pendingLen = -1;
++        s.pendingDigest = "";
+     }
+ 
+     /** P0-1：下载成功或确认内容一致后，一次性提交新基线并清空待提交快照 */
+@@ -5271,7 +5343,9 @@ public class MainActivity extends Activity {
+ 
+     /** 订阅下载：独立临时文件 + 单流重试 3 次（首试镜像，重试直连）→ SHA 对比 → 发布到 Download/ShanzaiAutoUpdate/ */
+     private void downloadSubscription(Subscription s, boolean manual) {
+-        File tmp = new File(getExternalFilesDir(null), "sub_" + s.id + ".part");
++        File tmpDir = getExternalFilesDir(null);
++        if (tmpDir == null) tmpDir = getCacheDir();   // 外部存储不可用时退回缓存目录，避免 NPE/不可写路径
++        File tmp = new File(tmpDir, "sub_" + s.id + ".part");
+         try {
+             boolean hasPending = !s.pendingName.isEmpty() || !s.pendingUrl.isEmpty();
+             String useName = hasPending ? s.pendingName : sanitizeName(s.assetName);
+@@ -5282,6 +5356,7 @@ public class MainActivity extends Activity {
+             String useEtag = hasPending ? s.pendingEtag : s.etag;
+             String useLm = hasPending ? s.pendingLm : s.lastModified;
+             long useLen = hasPending ? s.pendingLen : s.length;
++            String useDigest = hasPending ? TransferUtils.normalizeSha256Digest(s.pendingDigest) : "";
+             if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
+             setSubState(s, "下载中", "");
+             String mirrorUrl = applyMirror(useUrl, sessionMirrorOn, sessionMirrorPrefix);
+@@ -5294,6 +5369,8 @@ public class MainActivity extends Activity {
+                     try {
+                         int code = conn.getResponseCode();
+                         if (code != 200) { checkFatalHttp(code); throw new IOException("HTTP " + code); }
++                        long hdrLen = contentLength(conn);
++                        long expect = useLen > 0 ? useLen : hdrLen;
+                         InputStream in = conn.getInputStream();
+                         FileOutputStream out = new FileOutputStream(tmp);
+                         byte[] buf = new byte[65536];
+@@ -5304,6 +5381,13 @@ public class MainActivity extends Activity {
+                             try { out.close(); } catch (Exception ignored) {}
+                             try { in.close(); } catch (Exception ignored) {}
+                         }
++                        // 完整性：拒绝空文件；已知长度（API/探测 或 响应头）必须与实际字节数完全一致，
++                        // 避免连接提前关闭/代理截断/错误页被当作新版本发布并写成基线
++                        long got = tmp.length();
++                        if (!TransferUtils.lengthMatches(expect, got)) {
++                            throw new IOException(got <= 0 ? "下载内容为空"
++                                    : "下载长度不符：期望 " + expect + " 字节，实际 " + got + " 字节");
++                        }
+                         ok = true;
+                     } finally {
+                         conn.disconnect();
+@@ -5319,12 +5403,21 @@ public class MainActivity extends Activity {
+ 
+             String sha = sha256File(tmp);
+             long len = tmp.length();
++            // 完整性：GitHub API 给出 digest 时强制校验 SHA-256，不一致绝不发布到下载目录
++            if (!useDigest.isEmpty() && !useDigest.equalsIgnoreCase(sha)) {
++                throw new IOException("SHA-256 校验失败：期望 " + useDigest.substring(0, 12)
++                        + "…，实际 " + sha.substring(0, 12) + "…");
++            }
+             // 长度与 SHA 均未变：服务器可能只是缓存刷新，内容相同 → 不重复下载/通知，但仍提交基线
+             if (len > 0 && len == s.length && !s.sha256.isEmpty() && s.sha256.equalsIgnoreCase(sha)) {
+-                commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
+-                setSubState(s, "已是最新", "");
+-                appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
+-                return;
++                if (hasLocalCopy(s.localPath, len)) {
++                    commitSubBaseline(s, useName, useUrl, useTag, useEtag, useLm, useLen, sha, len);
++                    setSubState(s, "已是最新", "");
++                    appendLog("订阅[" + s.name + "] 内容与本地一致（SHA-256 相同），不重复下载");
++                    return;
++                }
++                // 本地副本已被删除或损坏：不能当作"已有"，继续向下发布
++                appendLog("订阅[" + s.name + "] 内容未变但本地副本缺失，重新保存到下载目录");
+             }
+             String saved = publishSubFile(tmp, useName);
+             s.lastDownloadName = useName;
+@@ -5395,6 +5488,28 @@ public class MainActivity extends Activity {
+         return dst.getAbsolutePath();
+     }
+ 
++    /** 本地已发布文件是否仍存在且长度一致（用于「内容未变不重复下载」判断） */
++    private boolean hasLocalCopy(String path, long expectLen) {
++        if (path == null || path.isEmpty()) return false;
++        try {
++            if (path.startsWith("content://")) {
++                android.os.ParcelFileDescriptor pfd =
++                        getContentResolver().openFileDescriptor(Uri.parse(path), "r");
++                if (pfd == null) return false;
++                try {
++                    long stat = pfd.getStatSize();
++                    return stat < 0 || expectLen <= 0 || stat == expectLen;
++                } finally {
++                    try { pfd.close(); } catch (Exception ignored) {}
++                }
++            }
++            File f = new File(path);
++            return f.exists() && (expectLen <= 0 || f.length() == expectLen);
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
+     /** 订阅下载完成通知：点击回到应用（侧边栏可见文件路径）；每个订阅独立通知 ID */
+     private void notifySubDone(String subName, String fileName, long subId) {
+         try {
+diff --git a/app/src/com/qwen/ghdownloader/TransferUtils.java b/app/src/com/qwen/ghdownloader/TransferUtils.java
+index 5e8efcd..5c0fc7b 100644
+--- a/app/src/com/qwen/ghdownloader/TransferUtils.java
++++ b/app/src/com/qwen/ghdownloader/TransferUtils.java
+@@ -37,6 +37,41 @@ public final class TransferUtils {
+         return s;
+     }
+ 
++    /** 文件名是否带扩展名：按名去重前用于区分真实文件名与 .../download?id=1 这类同名直链 */
++    public static boolean hasFileExtension(String name) {
++        if (name == null) return false;
++        int dot = name.lastIndexOf('.');
++        return dot > 0 && dot < name.length() - 1;
++    }
++
++    /** 解析 GitHub Release API 的 digest 字段（形如 sha256:<64位hex>）；非 sha256 或格式不符返回空串 */
++    public static String normalizeSha256Digest(String digest) {
++        if (digest == null) return "";
++        String d = digest.trim().toLowerCase(Locale.ROOT);
++        if (d.startsWith("sha256:")) d = d.substring(7).trim();
++        if (d.length() != 64) return "";
++        for (int i = 0; i < 64; i++) {
++            char c = d.charAt(i);
++            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return "";
++        }
++        return d;
++    }
++
++    /** 下载长度校验：空内容一律不通过；期望长度未知（<=0）时放行；已知则必须完全一致 */
++    public static boolean lengthMatches(long expected, long actual) {
++        if (actual <= 0) return false;
++        if (expected <= 0) return true;
++        return expected == actual;
++    }
++
++    /** 响应 Content-Type 是否可能为网页/文本（缺失时按文本处理，兼容未返回该头的服务器） */
++    public static boolean isTextualContentType(String contentType) {
++        if (contentType == null) return true;
++        String ct = contentType.trim().toLowerCase(Locale.ROOT);
++        if (ct.isEmpty()) return true;
++        return ct.contains("html") || ct.contains("text") || ct.contains("json") || ct.contains("xml");
++    }
++
+     /** 校验 206 响应的 Content-Range 起点与请求一致，防止把错位数据写进文件 */
+     public static void checkRangeStart(HttpURLConnection c, long expectedStart, int code) throws IOException {
+         String cr = c.getHeaderField("Content-Range");
+diff --git a/verify/BugFixTest.java b/verify/BugFixTest.java
+index 38f29d3..583b40c 100644
+--- a/verify/BugFixTest.java
++++ b/verify/BugFixTest.java
+@@ -83,6 +83,40 @@ public class BugFixTest {
+         expectInvalidRange(200, null, 100, false, "200 without Content-Range allowed");
+         expectInvalidRange(206, "bytes 100-199/*", 100, false, "206 with unknown total allowed");
+ 
++        // 订阅完整性：digest 解析、长度校验
++        String hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++        eq(TransferUtils.normalizeSha256Digest("sha256:" + hex64), hex64, "digest sha256 prefix stripped");
++        eq(TransferUtils.normalizeSha256Digest("SHA256:" + hex64.toUpperCase()), hex64, "digest uppercase normalized");
++        eq(TransferUtils.normalizeSha256Digest("md5:1234"), "", "non-sha256 digest rejected");
++        eq(TransferUtils.normalizeSha256Digest("sha256:xyz"), "", "malformed digest rejected");
++        eq(TransferUtils.normalizeSha256Digest(""), "", "empty digest");
++        eq(TransferUtils.normalizeSha256Digest(null), "", "null digest");
++
++        ok(TransferUtils.lengthMatches(-1, 100), "unknown expected length accepted");
++        ok(TransferUtils.lengthMatches(0, 5), "zero expected means unknown");
++        ok(TransferUtils.lengthMatches(100, 100), "exact length matches");
++        ok(!TransferUtils.lengthMatches(100, 99), "truncated length rejected");
++        ok(!TransferUtils.lengthMatches(100, 101), "oversized length rejected");
++        ok(!TransferUtils.lengthMatches(100, 0), "empty download rejected");
++        ok(!TransferUtils.lengthMatches(-1, 0), "empty download rejected when length unknown");
++
++        // 候选去重：仅带扩展名的真实文件名按名去重，避免同名直链被误合并
++        ok(TransferUtils.hasFileExtension("app.apk"), "apk has extension");
++        ok(TransferUtils.hasFileExtension("a.tar.gz"), "tar.gz has extension");
++        ok(!TransferUtils.hasFileExtension("download"), "no extension");
++        ok(!TransferUtils.hasFileExtension(".apk"), "leading dot is not extension");
++        ok(!TransferUtils.hasFileExtension("a."), "trailing dot is not extension");
++        ok(!TransferUtils.hasFileExtension(null), "null name");
++
++        // 页面解析：二进制响应不得被当作网页文本扫链接
++        ok(TransferUtils.isTextualContentType("text/html; charset=utf-8"), "html textual");
++        ok(TransferUtils.isTextualContentType("application/json"), "json textual");
++        ok(TransferUtils.isTextualContentType(""), "missing content-type treated as textual");
++        ok(TransferUtils.isTextualContentType(null), "null content-type treated as textual");
++        ok(!TransferUtils.isTextualContentType("application/octet-stream"), "octet-stream binary");
++        ok(!TransferUtils.isTextualContentType("application/zip"), "zip binary");
++        ok(!TransferUtils.isTextualContentType("application/vnd.android.package-archive"), "apk binary");
++
+         System.out.println("BUGFIX_TEST_OK: " + passed + " assertions passed");
+     }
+ }
+-- 
+2.43.0
+

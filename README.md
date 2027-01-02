@@ -71,7 +71,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 │   ├── logs/                       真机运行日志与索引（2.1 ~ 2.4）
 │   ├── snapshots/                  历史版本源码快照（2.1 ~ 2.4）
 │   ├── screenshots/                历史验证截图
-│   └── library-export/             资料库导出：v4.1 交接包、审查报告、历史补丁（详见该目录 README）
+│   └── library-export/             资料库导出：v4.1 交接包、轮转任务/巡检资料、审查报告、历史补丁（详见该目录 README）
 ├── 使用说明.md
 └── README.md
 ```

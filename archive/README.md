@@ -8,7 +8,7 @@
 | `archive/logs/` | `docs/logs/` | 13 份真机运行日志（2.1 ~ 2.4，realme RMX3800）+ 日志索引 |
 | `archive/snapshots/` | `docs/snapshots/` | 4 个历史版本源码快照（2.1 ~ 2.4） |
 | `archive/screenshots/` | `verify/` | 2 张历史验证截图（剪贴板多链接 / DeepSeek 多链接弹窗） |
-| `archive/library-export/` | WorkBuddy 资料库（并行会话 Rem） | 12 份资料库导出：v4.1 交接包（说明 + 补丁 + 整文件）、两轮审查报告、历史补丁、推送配置脚本；详见该目录 README |
+| `archive/library-export/` | WorkBuddy 资料库（并行会话 Rem） | 23 份资料库导出：v4.1 交接包（说明 + 补丁 + 整文件）、轮转任务 A/B/C 交接与补丁、v3.1 三轮巡检报告、审查报告、历史补丁、推送配置脚本；详见该目录 README |
 
 ## 归档说明
 
