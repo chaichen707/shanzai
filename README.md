@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：4.2（versionCode 44）
+- 当前版本：4.3（versionCode 45）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -26,9 +26,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-4.2-vc44.apk](release/Shanzai-4.2-vc44.apk)（287,719 字节，SHA-256 `08ac948be8a22b0d74c90002989fcd9d452e3a13e74a92491bde748467480312`）。
+最新安装包：[release/Shanzai-4.3-vc45.apk](release/Shanzai-4.3-vc45.apk)（287,719 字节，SHA-256 `10d4e5aba905d3ba64a7c1a199badef34be94fe10587f078bfb62cc52e6b27b4`）。
 
-- 同为 GitHub Release [v4.2-vc44](../../releases/tag/v4.2-vc44) 的附件，可直接下载
+- 同为 GitHub Release [v4.3-vc45](../../releases/tag/v4.3-vc45) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -59,10 +59,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（4.2 / versionCode 44）
+├── app/                            当前源码（4.3 / versionCode 45）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（4.2 / vc44，只留最新版）
+├── release/                        正式安装包（4.3 / vc45，只留最新版）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
@@ -94,6 +94,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 4.3 | 45 | **缺陷收尾（资料库待修清单 5 项）**：#1 支持 0 字节文件（`finalizeTask`/`publishToDownloads` 放行服务器声明的 0 字节结果，空响应仍判失败）；#3 订阅字段级并发（字段组成组 `synchronized(s)`、`toJson()` 快照、跨实例静态写锁）；#4 通知权限被拒不再误清 `pendingUpdateInfo`；#5 单流进度已满且 part 完整时短路直接收尾（缺文件/截断才重下）；#2 缓解（Activity 销毁后旧实例不再写订阅配置/日志，跨实例写盘静态加锁）；配色沿用 4.2 未动 |
 | 4.2 | 44 | **亮蓝配色 + 色彩层次**：主蓝整体提亮（BLUE #1E88E5→#4DA3FF、GRAD_B #2F6BFF→#4A8CFF、强调 #35D6FF→#5CB6FF），按压态/开关/速度曲线/状态色同步；新增 6 色分区点缀色板，卡片标题竖条与卡片背景淡晕染按卡片轮转、多分块进度条按分块轮转、底部导航选中态为亮蓝→柔紫淡渐变胶囊；主题背景三项仍保持 #0B0F1A，不动 4.1 黑边根治成果 |
 | 4.1 | 43 | **订阅修复**：下载走镜像加速（手动镜像→自动测速→直连）、失败冷却 30 分钟不再循环触发首次基线、首次基线 >50MB 标「待下载」不自动跑、日志区分网络失败/检查失败；**顶部黑边根治**：主题改 NoActionBar 去掉系统 #212121 灰条，内容全屏绘制到状态栏后面由 #0B0F1A 背景覆盖，insets 适配状态栏/导航栏/输入法 |
 | 4.0.1 | 42 | 界面：状态栏/导航栏/窗口背景统一为 #0B0F1A（自定义主题 ShanzaiTheme），消除顶部黑边，顺带修掉冷启动闪白屏 |

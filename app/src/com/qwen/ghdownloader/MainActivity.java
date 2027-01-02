@@ -185,6 +185,51 @@ public class MainActivity extends Activity {
         String holdTag = "";               // 问题3：首次基线大文件仅手动下载的版本标识（点击下载后清空）
         volatile boolean downloadBusy = false;  // 问题2-5：同一订阅同版本只允许一个下载任务
         volatile boolean busy = false;     // 同一订阅同时只跑一个检查/下载
+
+        /** #3 修复：字段快照在对象锁内完成，避免与另一线程正在写入的字段组交错（落盘半更新状态） */
+        synchronized JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                o.put("name", name);
+                o.put("url", url);
+                o.put("enabled", enabled);
+                o.put("wifiOnly", wifiOnly);
+                o.put("autoDownload", autoDownload);
+                o.put("matchRules", matchRules);
+                o.put("assetName", assetName);
+                o.put("assetUrl", assetUrl);
+                o.put("tag", tag);
+                o.put("etag", etag);
+                o.put("lastModified", lastModified);
+                o.put("length", length);
+                o.put("sha256", sha256);
+                o.put("localPath", localPath);
+                o.put("lastDownloadName", lastDownloadName);
+                o.put("lastDownloadPath", lastDownloadPath);
+                o.put("lastCheck", lastCheck);
+                o.put("state", state);
+                o.put("error", error);
+                o.put("presetKey", presetKey);
+                o.put("assetType", assetType);
+                o.put("expectedPkg", expectedPkg);
+                o.put("pendingName", pendingName);
+                o.put("pendingUrl", pendingUrl);
+                o.put("pendingTag", pendingTag);
+                o.put("pendingEtag", pendingEtag);
+                o.put("pendingLm", pendingLm);
+                o.put("pendingLen", pendingLen);
+                o.put("downloadedTag", downloadedTag);
+                o.put("downloadedAsset", downloadedAsset);
+                o.put("lastLocalPath", lastLocalPath);
+                o.put("lastSha256", lastSha256);
+                o.put("lastError", lastError);
+                o.put("lastAttemptTime", lastAttemptTime);
+                o.put("nextRetryTime", nextRetryTime);
+                o.put("holdTag", holdTag);
+            } catch (Exception ignored) {}
+            return o;
+        }
     }
 
     private final List<Candidate> candidates = new ArrayList<>();
@@ -221,6 +266,10 @@ public class MainActivity extends Activity {
     private long lastSaveTime = 0;
     private final List<String> recentLogs = new ArrayList<>();
     private final Object logLock = new Object();
+    /** #2 缓解：Activity 实例已销毁（旋转/主题切换重建），旧实例残留任务不再写盘/刷 UI */
+    private volatile boolean destroyed = false;
+    /** 跨实例日志文件写锁（#2 缓解：新旧实例不交叉写同一日志文件） */
+    private static final Object LOG_FILE_LOCK = new Object();
 
     // ---------------- 自动更新状态 ----------------
     private static final String UPDATE_OWNER = "chaichen707";
@@ -2491,13 +2540,11 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
+            // #4 修复：通知权限不是下载/自动更新的前置条件，被拒仅记录，不清理 pendingUpdateInfo
             if (!granted) {
-                if (pendingUpdateInfo != null) {
-                    pendingUpdateInfo = null;
-                    appendLog("自动更新：未授予通知权限，跳过本次自动更新");
-                }
-                return;
+                appendLog("未授予通知权限：下载与更新继续，但不显示进度通知");
             }
+            return;
         }
         if (requestCode != 1) return;
         if (!granted) {
@@ -2544,6 +2591,7 @@ public class MainActivity extends Activity {
         synchronized (logLock) {
             recentLogs.add(line);
             while (recentLogs.size() > 400) recentLogs.remove(0);
+            synchronized (LOG_FILE_LOCK) {   // #2 缓解：新旧实例不交叉写同一日志文件
             try {
                 File lf = logFile();
                 FileOutputStream out = new FileOutputStream(lf, true);
@@ -2572,10 +2620,11 @@ public class MainActivity extends Activity {
                     trunc.close();
                 }
             } catch (Exception ignored) {}
+            }
         }
         ui.post(new Runnable() {
             @Override public void run() {
-                if (logText == null) return;
+                if (destroyed || logText == null) return;
                 logText.append(line + "\n");
                 // P1-4：TextView 文本同样限幅，避免长运行内存持续膨胀
                 try {
@@ -4639,11 +4688,24 @@ public class MainActivity extends Activity {
         if (multi) {
             mergeChunks(t);
         } else {
+            if (cancelled || paused) return;
+            // #5 修复：进度已满且 part 文件完整时直接收尾，避免重试/恢复时 416 或全量重下
+            if (t.size > 0 && t.pos[0] >= t.size) {
+                if (tmp != null && tmp.exists() && tmp.length() == t.size) {
+                    finalizeTask(t, tmp);
+                    return;
+                }
+                // part 文件缺失或被截断：重置进度后正常单流重下
+                if (t.pos[0] > 0) {
+                    doneBytes.addAndGet(-t.pos[0]);
+                    t.pos[0] = 0;
+                }
+                t.rangeOk = false;
+            }
             if (t.pos[0] > 0 && !t.rangeOk) {
                 doneBytes.addAndGet(-t.pos[0]);
                 t.pos[0] = 0;
             }
-            if (cancelled || paused) return;
             singleStream(t, mirrors, directUrl, tmp);
         }
         if (cancelled || paused) return;
@@ -4908,7 +4970,8 @@ public class MainActivity extends Activity {
 
     /** 发布到公共下载目录：API>=29 走 MediaStore IS_PENDING 并复核字节数；API<29 同目录 .tmp 后 renameTo */
     private void publishToDownloads(File tmp, String name, long expectedLen) throws IOException {
-        if (expectedLen <= 0) throw new IOException("待发布文件为空");
+        // #1 修复：0 字节文件是合法结果（服务器声明 Content-Length: 0）；仅负值视为非法
+        if (expectedLen < 0) throw new IOException("待发布文件长度未知");
         if (Build.VERSION.SDK_INT >= 29) {
             Uri uri = null;
             try {
@@ -5666,67 +5729,35 @@ public class MainActivity extends Activity {
         appendLog("预置订阅：恢复默认预置订阅，补回 " + added + " 条");
     }
 
-    /** P1-3：加锁 + 临时文件原子替换，避免 subPool 多线程与主线程并发写坏配置 */
-    private synchronized void saveSubscriptions() {
-        File target = subFile();
-        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
-        FileOutputStream out = null;
-        try {
-            JSONArray arr = new JSONArray();
-            for (Subscription s : new ArrayList<>(subscriptions)) {
-                JSONObject o = new JSONObject();
-                o.put("id", s.id);
-                o.put("name", s.name);
-                o.put("url", s.url);
-                o.put("enabled", s.enabled);
-                o.put("wifiOnly", s.wifiOnly);
-                o.put("autoDownload", s.autoDownload);
-                o.put("matchRules", s.matchRules);
-                o.put("assetName", s.assetName);
-                o.put("assetUrl", s.assetUrl);
-                o.put("tag", s.tag);
-                o.put("etag", s.etag);
-                o.put("lastModified", s.lastModified);
-                o.put("length", s.length);
-                o.put("sha256", s.sha256);
-                o.put("localPath", s.localPath);
-                o.put("lastDownloadName", s.lastDownloadName);
-                o.put("lastDownloadPath", s.lastDownloadPath);
-                o.put("lastCheck", s.lastCheck);
-                o.put("state", s.state);
-                o.put("error", s.error);
-                o.put("presetKey", s.presetKey);
-                o.put("assetType", s.assetType);
-                o.put("expectedPkg", s.expectedPkg);
-                o.put("pendingName", s.pendingName);
-                o.put("pendingUrl", s.pendingUrl);
-                o.put("pendingTag", s.pendingTag);
-                o.put("pendingEtag", s.pendingEtag);
-                o.put("pendingLm", s.pendingLm);
-                o.put("pendingLen", s.pendingLen);
-                o.put("downloadedTag", s.downloadedTag);
-                o.put("downloadedAsset", s.downloadedAsset);
-                o.put("lastLocalPath", s.lastLocalPath);
-                o.put("lastSha256", s.lastSha256);
-                o.put("lastError", s.lastError);
-                o.put("lastAttemptTime", s.lastAttemptTime);
-                o.put("nextRetryTime", s.nextRetryTime);
-                o.put("holdTag", s.holdTag);
-                arr.put(o);
+    /** 跨 Activity 实例写盘互斥锁（#2 缓解：旧实例残留任务不会和新实例同时写同一份配置） */
+    private static final Object SUB_FILE_LOCK = new Object();
+
+    /** P1-3 + #3：静态锁 + 逐订阅对象锁快照 + 临时文件原子替换，避免并发写坏配置或落盘半更新状态 */
+    private void saveSubscriptions() {
+        synchronized (SUB_FILE_LOCK) {
+            if (destroyed) return;   // #2 缓解：已销毁的旧实例不再写盘，避免覆盖新实例状态
+            File target = subFile();
+            File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+            FileOutputStream out = null;
+            try {
+                JSONArray arr = new JSONArray();
+                for (Subscription s : new ArrayList<>(subscriptions)) {
+                    arr.put(s.toJson());
+                }
+                out = new FileOutputStream(tmp);
+                out.write(arr.toString(2).getBytes("UTF-8"));
+                out.flush();
+                out.getFD().sync();
+                out.close();
+                out = null;
+                if (!tmp.renameTo(target)) {
+                    target.delete();
+                    if (!tmp.renameTo(target)) throw new IOException("订阅配置重命名失败");
+                }
+            } catch (Exception ignored) {
+                if (out != null) try { out.close(); } catch (Exception e) {}
+                tmp.delete();
             }
-            out = new FileOutputStream(tmp);
-            out.write(arr.toString(2).getBytes("UTF-8"));
-            out.flush();
-            out.getFD().sync();
-            out.close();
-            out = null;
-            if (!tmp.renameTo(target)) {
-                target.delete();
-                if (!tmp.renameTo(target)) throw new IOException("订阅配置重命名失败");
-            }
-        } catch (Exception ignored) {
-            if (out != null) try { out.close(); } catch (Exception e) {}
-            tmp.delete();
         }
     }
 
@@ -5736,11 +5767,13 @@ public class MainActivity extends Activity {
     }
 
     private void setSubState(Subscription s, String state, String error) {
-        s.state = state;
-        s.error = error == null ? "" : error;
+        synchronized (s) {   // #3：状态字段成组写入，避免与另一线程的基线提交交错
+            s.state = state;
+            s.error = error == null ? "" : error;
+        }
         saveSubscriptions();
         ui.post(new Runnable() {
-            @Override public void run() { rebuildSubscriptions(); }
+            @Override public void run() { if (!destroyed) rebuildSubscriptions(); }
         });
     }
 
@@ -5948,23 +5981,27 @@ public class MainActivity extends Activity {
 
     /** 问题2：下载成功后记录下载结果并清空失败信息/冷却 */
     private void markSubDownloadOk(Subscription s, String asset, String tag, String sha, String localPath) {
-        s.downloadedTag = tag == null ? "" : tag;
-        s.downloadedAsset = asset == null ? "" : asset;
-        s.lastSha256 = sha == null ? "" : sha;
-        s.lastLocalPath = localPath == null ? "" : localPath;
-        s.lastError = "";
-        s.nextRetryTime = 0;
-        s.holdTag = "";
-        s.sha256 = s.lastSha256;
+        synchronized (s) {   // #3：下载结果字段组成组更新
+            s.downloadedTag = tag == null ? "" : tag;
+            s.downloadedAsset = asset == null ? "" : asset;
+            s.lastSha256 = sha == null ? "" : sha;
+            s.lastLocalPath = localPath == null ? "" : localPath;
+            s.lastError = "";
+            s.nextRetryTime = 0;
+            s.holdTag = "";
+            s.sha256 = s.lastSha256;
+        }
         saveSubscriptions();
     }
 
     /** 问题2：下载失败后记录 lastError / lastAttemptTime / nextRetryTime（30 分钟冷却） */
     private void markSubDownloadFail(Subscription s, String msg) {
         long now = System.currentTimeMillis();
-        s.lastError = msg == null ? "" : msg;
-        s.lastAttemptTime = now;
-        s.nextRetryTime = now + SUB_RETRY_COOLDOWN_MS;
+        synchronized (s) {   // #3：失败字段组成组更新
+            s.lastError = msg == null ? "" : msg;
+            s.lastAttemptTime = now;
+            s.nextRetryTime = now + SUB_RETRY_COOLDOWN_MS;
+        }
         saveSubscriptions();
     }
 
@@ -5975,7 +6012,7 @@ public class MainActivity extends Activity {
     private void checkSubscription(Subscription s, boolean manual) {
         try {
             setSubState(s, "检查中", "");
-            s.lastCheck = System.currentTimeMillis();
+            synchronized (s) { s.lastCheck = System.currentTimeMillis(); }   // #3：字段成组更新
             String url = s.url.trim();
             appendLog("订阅[" + s.name + "] 开始检查: " + url);
             ReleaseLink rl = parseSubLink(url);
@@ -6028,7 +6065,7 @@ public class MainActivity extends Activity {
                         || (newLen > 0 && s.length > 0 && newLen != s.length);
             }
             // 问题2-1：检查解析成功后立即持久化版本基线（tag/assetName/assetUrl/size/etag/lastCheckTime）
-            s.lastCheck = System.currentTimeMillis();
+            synchronized (s) { s.lastCheck = System.currentTimeMillis(); }
             if (changed) {
                 commitSubBaseline(s, newName, newUrl, newTag, newEtag, newLm, newLen, s.sha256, newLen);
             } else {
@@ -6082,7 +6119,7 @@ public class MainActivity extends Activity {
                 appendLog("订阅[" + s.name + "] 首次基线：已记录基线版本 " + baselineShow + "，评估是否自动下载");
                 if (newLen <= 0 || newLen > SUB_FIRST_AUTO_MAX_BYTES) {
                     // 问题3-1：超大/大小未知 → 只标记待下载并通知用户点击，不自动跑流量
-                    s.holdTag = vKey;
+                    synchronized (s) { s.holdTag = vKey; }   // #3
                     saveSubscriptions();
                     String reason = newLen > 0
                             ? ("首次自动下载仅限 " + human(SUB_FIRST_AUTO_MAX_BYTES) + " 以内，当前 "
@@ -6148,14 +6185,16 @@ public class MainActivity extends Activity {
     /** P0-1：下载成功或确认内容一致后，一次性提交新基线并清空待提交快照 */
     private void commitSubBaseline(Subscription s, String name, String url, String tag,
             String etag, String lm, long expectLen, String sha, long len) {
-        s.assetName = name;
-        s.assetUrl = url;
-        s.tag = tag;
-        s.etag = etag;
-        s.lastModified = lm;
-        s.length = len > 0 ? len : expectLen;
-        s.sha256 = sha;
-        clearSubPending(s);
+        synchronized (s) {   // #3：基线字段组与 pending 快照成组提交，避免落盘半更新状态
+            s.assetName = name;
+            s.assetUrl = url;
+            s.tag = tag;
+            s.etag = etag;
+            s.lastModified = lm;
+            s.length = len > 0 ? len : expectLen;
+            s.sha256 = sha;
+            clearSubPending(s);
+        }
         saveSubscriptions();
     }
 
@@ -6194,8 +6233,10 @@ public class MainActivity extends Activity {
             baselineShow = (useTag.isEmpty() ? "-" : useTag) + " / " + useName
                     + (useLen > 0 ? " (" + human(useLen) + ")" : "");
             if (useName.isEmpty()) throw new IOException("订阅资产名为空，无法发布文件");
-            s.lastAttemptTime = System.currentTimeMillis();
-            if (!s.holdTag.isEmpty()) s.holdTag = "";   // 用户主动点击下载后解除“仅手动”
+            synchronized (s) {   // #3：尝试时间与解除“仅手动”标记成组更新
+                s.lastAttemptTime = System.currentTimeMillis();
+                if (!s.holdTag.isEmpty()) s.holdTag = "";   // 用户主动点击下载后解除“仅手动”
+            }
             setSubState(s, "下载中", "");
             appendLog("订阅[" + s.name + "] 开始下载：" + useName
                     + (useLen > 0 ? " (" + human(useLen) + ")" : "") + "，当前基线版本 " + baselineShow);
@@ -6276,10 +6317,12 @@ public class MainActivity extends Activity {
                         + "，包内 vc" + newVc + (installedVc > 0 ? " > 已装 vc" + installedVc : "（未安装）"));
             }
             String saved = publishSubFile(tmp, useName);
-            s.lastDownloadName = useName;
-            s.lastDownloadPath = saved;
-            s.localPath = saved;
-            if (len > 0) s.length = len;
+            synchronized (s) {   // #3：下载落点与长度成组更新
+                s.lastDownloadName = useName;
+                s.lastDownloadPath = saved;
+                s.localPath = saved;
+                if (len > 0) s.length = len;
+            }
             markSubDownloadOk(s, useName, useTag, sha, saved);
             setSubState(s, "已下载", "");
             if (isApk) notifySubApkReady(s);
@@ -6910,7 +6953,8 @@ public class MainActivity extends Activity {
         if (cancelled || paused) return;
         if (tmp == null || !tmp.exists()) throw new IOException("临时文件不存在: " + t.name);
         long len = tmp.length();
-        if (len <= 0) throw new IOException("临时文件为空: " + t.name);
+        // #1 修复：服务器声明 0 字节（t.size==0 且收到成功响应）时 0 字节是合法结果；其余空临时文件仍判失败
+        if (len <= 0 && !(len == 0 && t.size == 0)) throw new IOException("临时文件为空: " + t.name);
         if (t.size > 0 && len != t.size) {
             throw new IOException("文件长度校验失败：期望 " + t.size + " 字节，实际 " + len + " 字节");
         }
@@ -7137,6 +7181,7 @@ public class MainActivity extends Activity {
     }
     @Override
     protected void onDestroy() {
+        destroyed = true;   // #2 缓解：先置位，旧实例残留任务不再写订阅配置
         super.onDestroy();
         if (!downloading) {
             cancelled = true;
