@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 状态栏/导航栏/窗口背景与界面背景同色，消除顶部黑边与冷启动闪屏 -->
-    <style name="ShanzaiTheme" parent="@android:style/Theme.Material.Light.DarkActionBar">
+    <!-- 界面背景色，与代码内 COL_BG 保持一致 -->
+    <!-- NoActionBar：App 自带顶部标题栏，去掉系统 ActionBar（否则顶部会多出一条 #212121 深灰条） -->
+    <style name="ShanzaiTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:statusBarColor">#0B0F1A</item>
         <item name="android:navigationBarColor">#0B0F1A</item>
         <item name="android:windowBackground">#0B0F1A</item>
         <item name="android:colorAccent">#3B82F6</item>
         <item name="android:colorControlActivated">#3B82F6</item>
+        <!-- 深色状态栏背景必须配浅色图标 -->
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>
