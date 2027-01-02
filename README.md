@@ -25,9 +25,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-3.7-vc38.apk](release/Shanzai-3.7-vc38.apk)（275,431 字节，SHA-256 见 Release 说明）。
+最新安装包：[release/Shanzai-3.8-vc39.apk](release/Shanzai-3.8-vc39.apk)（279,527 字节，SHA-256 `dbf0127138a620f3ca78eb1ad65554abd0ee2a0334292d77d3f7bf60f9bd863a`）。
 
-- 同为 GitHub Release [v3.7-vc38](../../releases/tag/v3.7-vc38) 的附件，可直接下载
+- 同为 GitHub Release [v3.8-vc39](../../releases/tag/v3.8-vc39) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -61,7 +61,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 ├── app/                            当前源码（3.8 / versionCode 39）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（3.7 / vc38）
+├── release/                        正式安装包（3.8 / vc39）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
