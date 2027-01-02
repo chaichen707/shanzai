@@ -260,21 +260,24 @@ public class MainActivity extends Activity {
     // ---------------- 自动镜像测速 / 自适应线程 ----------------
     /** 自动镜像前缀池：国内可用 gh-proxy 前缀，逐个测速选最快（按实测速度从快到慢排列） */
     private static final String[] AUTO_MIRROR_PREFIXES = {
-            "https://ghproxy.mirror.skybyte.me/",   // ~1.0 MB/s
-            "https://gh-proxy.gdpicp.top/",          // ~0.6 MB/s
-            "https://github.cnxiaobai.com/",         // ~0.45 MB/s
-            "https://gh.sixyin.com/",
-            "https://sina.dev/",
+            "https://github.cnxiaobai.com/",
+            "https://ghproxy.cxkpro.top/",
+            "https://cors.isteed.cc/",
+            "https://gh-proxy.org/",
+            "https://gh-proxy.gdpicp.top/",
             "https://git.669966.xyz/",
-            "https://ghfast.top/",
+            "https://ghproxy.mirror.skybyte.me/",
+            "https://gh.noki.eu.org/",
+            "https://g.blfrp.cn/",
             "https://gh-proxy.com/",
-            "https://ghproxy.net/",
-            "https://mirror.ghproxy.com/",
-            "https://ghps.cc/"
+            "https://ghproxy.net/"
     };
     private static final long MIN_MULTI_SIZE = 8L * 1024 * 1024;   // 8MB 以下自动单流
-    private static final int PROBE_BYTES = 256 * 1024;             // 测速探测字节（256KB）
-    private static final int MAX_AUTO_THREADS = 32;                // 自适应线程硬上限
+    private static final long CHUNK_BYTES = 2L * 1024 * 1024;       // 固定 2MB 分块（每块新连接）
+    private static final int AUTO_CONCURRENCY = 24;                 // 分块并发数
+    private static final int PROBE_BYTES = 64 * 1024;               // 测速探测字节（64KB）
+    private static final long MIRROR_PROBE_TIMEOUT_MS = 5000L;      // 镜像测速总时限
+    private static final int MAX_AUTO_THREADS = 32;                 // 自适应线程硬上限
 
     /** 第一批：单流/分块统一最大重试次数（与原版本说明一致：6 次），指数退避 + 随机抖动 */
     private static final int MAX_RETRY = 6;
@@ -390,9 +393,11 @@ public class MainActivity extends Activity {
         boolean show = cur != null && cur.chunks() > 1 && cur.size > 0;
         chunkCard.setVisibility(show ? View.VISIBLE : View.GONE);
         if (!show) return;
+        final int chunks = cur.chunks();
+        final int bars = Math.min(chunks, 24);   // 分块多时合并显示，最多 24 条
         if (chunkCountBuilt != cur.chunks()) {
             chunkBars.removeAllViews();
-            for (int i = 0; i < cur.chunks(); i++) {
+            for (int i = 0; i < bars; i++) {
                 ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
                 pb.setMax(1000);
                 pb.setProgressDrawable(gradientProgressBarDrawable());
@@ -403,10 +408,16 @@ public class MainActivity extends Activity {
             }
             chunkCountBuilt = cur.chunks();
         }
-        for (int i = 0; i < cur.chunks(); i++) {
-            ProgressBar pb = (ProgressBar) chunkBars.getChildAt(i);
-            long total = cur.end(i) - cur.start(i) + 1;
-            long done = Math.max(0, Math.min(total, cur.pos[i] - cur.start(i)));
+        for (int b = 0; b < bars; b++) {
+            ProgressBar pb = (ProgressBar) chunkBars.getChildAt(b);
+            int from = (int) ((long) b * chunks / bars);
+            int to = (int) ((long) (b + 1) * chunks / bars);
+            long total = 0, done = 0;
+            for (int i = from; i < to; i++) {
+                long ct = Math.max(0, cur.end(i) - cur.start(i) + 1);
+                total += ct;
+                done += Math.max(0, Math.min(ct, cur.pos[i] - cur.start(i)));
+            }
             pb.setProgress((int) (done * 1000 / Math.max(1, total)));
         }
     }
@@ -445,8 +456,11 @@ public class MainActivity extends Activity {
         }
         synchronized int bumpConnFail() { return ++connFailCount; }
         int chunks() { return pos.length; }
-        long start(int i) { return i * size / pos.length; }
-        long end(int i) { return i == pos.length - 1 ? size - 1 : (i + 1) * size / pos.length - 1; }
+        long start(int i) { return (long) i * CHUNK_BYTES; }
+        long end(int i) {
+            if (i == pos.length - 1) return size - 1;
+            return Math.min(size - 1, (long) (i + 1) * CHUNK_BYTES - 1);
+        }
         void resetPos() {
             for (int i = 0; i < pos.length; i++) pos[i] = start(i);
         }
@@ -2870,6 +2884,15 @@ public class MainActivity extends Activity {
                     if (p.length > 6) t.etag = p[6];
                     if (p.length > 7) t.lastModified = p[7];
                     if (p.length > 8) t.finalUrl = p[8];
+                    if (t.rangeOk && t.size >= MIN_MULTI_SIZE) {
+                        long want = (t.size + CHUNK_BYTES - 1) / CHUNK_BYTES;
+                        if (want > 200000) want = 200000;
+                        int wantChunks = (int) Math.max(1, want);
+                        if (t.pos.length != wantChunks) {
+                            t.pos = new long[wantChunks];
+                            t.resetPos();
+                        }
+                    }
                     tasks.add(t);
                 } catch (Exception ignored) {
                     // P2-5：单行损坏跳过，不清空全部任务与断点进度
@@ -3338,7 +3361,7 @@ public class MainActivity extends Activity {
 
     /**
      * 测速：短超时下载 PROBE_BYTES 字节，返回吞吐（B/s）；失败返回 -1。
-     * 专用于镜像测速/自适应线程探测，超时比正式下载更短，避免拖慢启动。
+     * 专用于镜像测速，超时比正式下载更短，避免拖慢启动。
      */
     private long measureSpeed(String urlStr) {
         HttpURLConnection c = null;
@@ -3346,8 +3369,8 @@ public class MainActivity extends Activity {
             URL url = new URL(urlStr);
             c = (HttpURLConnection) url.openConnection();
             c.setInstanceFollowRedirects(true);
-            c.setConnectTimeout(5000);
-            c.setReadTimeout(8000);
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(3000);
             c.setRequestProperty("User-Agent", UA);
             c.setRequestProperty("Accept", "*/*");
             c.setRequestProperty("Range", "bytes=0-" + (PROBE_BYTES - 1));
@@ -3371,60 +3394,90 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 自动测速选最快镜像：返回最快通道完整 URL；全部失败返回 null */
-    private String pickFastestMirror(String url) {
-        if (!isGithubAsset(url)) return null;
-        String best = null;
-        long bestSpeed = -1;
-        for (String p : AUTO_MIRROR_PREFIXES) {
-            String m = p + (p.endsWith("/") ? "" : "/") + url;
-            Long cached = mirrorSpeedCache.get(m);
-            if (cached != null && cached == -2L) continue;   // 本会话已失败，跳过
-            long sp = (cached != null && cached > 0) ? cached : measureSpeed(m);
-            if (sp <= 0) { mirrorSpeedCache.put(m, -2L); continue; }
-            mirrorSpeedCache.put(m, sp);
-            if (sp > bestSpeed) { bestSpeed = sp; best = m; }
+    /**
+     * 并行测速全部内置镜像（每个短超时、64KB），总时限 5 秒，按速度从快到慢返回可用镜像完整 URL。
+     */
+    private List<String> pickMirrors(String url) {
+        List<String> result = new ArrayList<>();
+        if (!isGithubAsset(url)) return result;
+        final String[] prefixes = AUTO_MIRROR_PREFIXES;
+        List<String> mirrorUrls = new ArrayList<>();
+        List<Future<Long>> futures = new ArrayList<>();
+        ExecutorService probePool = Executors.newFixedThreadPool(prefixes.length);
+        try {
+            for (String p : prefixes) {
+                final String m = p + (p.endsWith("/") ? "" : "/") + url;
+                mirrorUrls.add(m);
+                Long cached = mirrorSpeedCache.get(m);
+                if (cached != null && cached == -2L) {
+                    futures.add(null);
+                    continue;
+                }
+                if (cached != null && cached > 0) {
+                    futures.add(probePool.submit(new java.util.concurrent.Callable<Long>() {
+                        @Override public Long call() { return cached; }
+                    }));
+                    continue;
+                }
+                futures.add(probePool.submit(new java.util.concurrent.Callable<Long>() {
+                    @Override public Long call() { return measureSpeed(m); }
+                }));
+            }
+            appendLog("镜像测速：并行测试 " + prefixes.length + " 个镜像（超时 " + (MIRROR_PROBE_TIMEOUT_MS / 1000) + " 秒）…");
+            long deadline = System.currentTimeMillis() + MIRROR_PROBE_TIMEOUT_MS;
+            Map<String, Long> speeds = new HashMap<>();
+            for (int i = 0; i < futures.size(); i++) {
+                Future<Long> f = futures.get(i);
+                if (f == null) continue;
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) { f.cancel(true); continue; }
+                try {
+                    long sp = f.get(remain, TimeUnit.MILLISECONDS);
+                    String m = mirrorUrls.get(i);
+                    if (sp > 0) {
+                        speeds.put(m, sp);
+                        mirrorSpeedCache.put(m, sp);
+                    } else {
+                        mirrorSpeedCache.put(m, -2L);
+                    }
+                } catch (Exception e) {
+                    f.cancel(true);
+                    mirrorSpeedCache.put(mirrorUrls.get(i), -2L);
+                }
+            }
+            List<Map.Entry<String, Long>> entries = new ArrayList<>(speeds.entrySet());
+            java.util.Collections.sort(entries, new java.util.Comparator<Map.Entry<String, Long>>() {
+                @Override public int compare(Map.Entry<String, Long> a, Map.Entry<String, Long> b) {
+                    return Long.compare(b.getValue(), a.getValue());
+                }
+            });
+            for (Map.Entry<String, Long> e : entries) result.add(e.getKey());
+            if (result.isEmpty()) {
+                appendLog("镜像测速：全部不可用，改用直连");
+            } else {
+                appendLog("镜像测速完成：" + result.size() + " 个可用，最快 " + hostOf(result.get(0))
+                        + " " + human(speeds.get(result.get(0))) + "/s");
+            }
+        } finally {
+            probePool.shutdownNow();
         }
-        return best;
+        return result;
     }
 
-    /** 自适应线程：按实测单连接吞吐 + 文件大小定线程数，返回 1~MAX_AUTO_THREADS */
+    private String pickFastestMirror(String url) {
+        List<String> list = pickMirrors(url);
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** 自动线程：分块引擎固定并发 24，小文件单流 */
     private int pickThreadsByProbe(Task t, String mirrorUrl, String directUrl) {
         long size = t.size;
         if (size > 0 && size < MIN_MULTI_SIZE) {
             appendLog("文件较小(" + human(size) + ")，自动单流: " + t.name);
             return 1;
         }
-        long speed = -1;
-        Long cached = mirrorSpeedCache.get(mirrorUrl);
-        if (cached != null && cached > 0) {
-            speed = cached;
-        } else {
-            speed = measureSpeed(mirrorUrl);
-            if (speed <= 0 && !mirrorUrl.equals(directUrl)) speed = measureSpeed(directUrl);
-            if (speed > 0) mirrorSpeedCache.put(mirrorUrl, speed);
-        }
-        int th;
-        if (speed <= 0) {
-            // 测速失败：直连按用户设置，镜像保守降并发
-            th = mirrorUrl.equals(directUrl) ? Math.max(4, sessionThreads) : 4;
-            appendLog("测速失败，退回默认线程 " + th + ": " + t.name);
-        } else if (speed < 100 * 1024) {
-            th = 16;
-        } else if (speed < 512 * 1024) {
-            th = 12;
-        } else if (speed < 2 * 1024 * 1024) {
-            th = 8;
-        } else {
-            th = 4;
-        }
-        th = Math.max(1, Math.min(MAX_AUTO_THREADS, th));
-        // 镜像通道本身并发脆弱，适度压上限
-        if (!mirrorUrl.equals(directUrl) && th > 8) th = 8;
-        if (speed > 0) {
-            appendLog("实测单连接 " + human(speed) + "/s，自适应线程 " + th + ": " + t.name);
-        }
-        return th;
+        appendLog("分块下载：2MB/块，并发 " + AUTO_CONCURRENCY + ": " + t.name);
+        return AUTO_CONCURRENCY;
     }
 
     private boolean isWifi() {
@@ -3659,7 +3712,7 @@ public class MainActivity extends Activity {
         lastTickBytes = doneBytes.get();
         ui.postDelayed(ticker, 500);
 
-        final ExecutorService sessionPool = Executors.newFixedThreadPool(sessionThreads + 1);
+        final ExecutorService sessionPool = Executors.newFixedThreadPool(Math.max(sessionThreads, AUTO_CONCURRENCY) + 1);
         pool = sessionPool;
         sessionPool.submit(new Runnable() {
             @Override public void run() {
@@ -4079,9 +4132,10 @@ public class MainActivity extends Activity {
     private void downloadTask(Task t) throws Exception {
         t.aborted = false;
         t.releaseRetryDone = false;
-        // 下载前先识别 GitHub Release 直链并解析出真实资产（latest/指定tag 两种形式）
+        // 指定 tag 的 releases/download/... 本身就是直链，直接下；
+        // 只有 /releases/latest/download/... 这类需要先查 API 找真实 tag/资产。
         ReleaseLink rl = parseReleaseLink(stripMirrorPrefix(t.url));
-        if (rl != null) {
+        if (rl != null && rl.isLatest()) {
             try {
                 ReleaseAsset a = resolveReleaseAsset(rl);
                 if (a != null) applyResolvedAsset(t, rl, a);
@@ -4108,35 +4162,50 @@ public class MainActivity extends Activity {
     private void downloadTaskInner(Task t) throws Exception {
         t.generation++;
         final String directUrl = t.url;
-        // 源选择优先级：手动镜像 > 自动镜像测速 > 直连
-        String mirrorUrl;
+        // 源选择：手动镜像 > 自动并行测速得到的多个可用镜像 > 直连。
+        // 镜像列表用于分块轮转；直连放最后兜底。
+        List<String> mirrors = new ArrayList<>();
         if (sessionMirrorOn) {
-            mirrorUrl = applyMirror(directUrl, true, sessionMirrorPrefix);
+            mirrors.add(applyMirror(directUrl, true, sessionMirrorPrefix));
         } else if (sessionAutoMirror && isGithubAsset(directUrl)) {
-            String auto = pickFastestMirror(directUrl);
-            if (auto != null) {
-                mirrorUrl = auto;
-                appendLog("自动镜像测速选中最快通道 " + hostOf(auto) + ": " + t.name);
-            } else {
-                mirrorUrl = directUrl;
-            }
-        } else {
-            mirrorUrl = directUrl;
+            mirrors.addAll(pickMirrors(directUrl));
         }
+        if (mirrors.isEmpty()) mirrors.add(directUrl);
+        String mirrorUrl = mirrors.get(0);
 
         SourceInfo infoM = probe(mirrorUrl);
+        if (infoM == null && !mirrorUrl.equals(directUrl)) {
+            // 主镜像探测失败：依次试列表里其它镜像，最后退回直连
+            String chosen = null;
+            SourceInfo retryInfo = null;
+            for (int i = 1; i < mirrors.size(); i++) {
+                retryInfo = probe(mirrors.get(i));
+                if (retryInfo != null) { chosen = mirrors.get(i); break; }
+            }
+            if (retryInfo == null) {
+                retryInfo = probe(directUrl);
+                chosen = directUrl;
+            }
+            if (retryInfo != null) {
+                appendLog("镜像不可用，改用 " + hostOf(chosen) + ": " + t.name);
+                mirrorUrl = chosen;
+                infoM = retryInfo;
+                if (mirrorUrl.equals(directUrl)) {
+                    mirrors.clear();
+                    mirrors.add(directUrl);
+                } else {
+                    mirrors.remove(mirrorUrl);
+                    mirrors.add(0, mirrorUrl);
+                }
+            } else {
+                mirrorUrl = directUrl;
+                mirrors.clear();
+                mirrors.add(directUrl);
+            }
+        }
         SourceInfo infoD = null;
-        if (!mirrorUrl.equals(directUrl)) {
-            infoD = probe(directUrl);
-        }
-        if (infoM == null && infoD != null) {
-            appendLog("镜像不可用，退回直连: " + t.name);
-            mirrorUrl = directUrl;
-            infoM = infoD;
-            infoD = null;
-        }
         boolean consistent = true;
-        if (infoM != null && infoD != null) {
+        if (infoD != null && infoM != null) {
             if (infoM.length > 0 && infoD.length > 0 && infoM.length != infoD.length) {
                 consistent = false;
                 appendLog("多源长度不一致（" + infoM.length + " vs " + infoD.length + "），改用主源单流: " + t.name);
@@ -4195,15 +4264,25 @@ public class MainActivity extends Activity {
         if (sessionAutoThreads) {
             effThreads = pickThreadsByProbe(t, mirrorUrl, directUrl);
         } else {
-            effThreads = sessionThreads;
-            if (!mirrorUrl.equals(directUrl) && effThreads > 4) {
-                effThreads = 4;
-                appendLog("镜像模式并发降为4，减少被断流: " + t.name);
-            }
+            effThreads = Math.max(1, sessionThreads);
         }
-        if (rangeOk && t.chunks() == 1 && effThreads > 1 && t.pos[0] == 0) {
-            t.pos = new long[effThreads];
-            t.resetPos();
+        // 固定 2MB 分块：size 已知且支持 Range 时，分块数 = ceil(size / 2MB)
+        if (rangeOk && t.size >= MIN_MULTI_SIZE) {
+            long want = (t.size + CHUNK_BYTES - 1) / CHUNK_BYTES;
+            if (want > 200000) want = 200000;
+            int wantChunks = (int) Math.max(1, want);
+            if (t.chunks() != wantChunks) {
+                long oldDone = t.downloaded();
+                if (oldDone > 0) doneBytes.addAndGet(-oldDone);
+                deleteChunkFiles(t);
+                t.pos = new long[wantChunks];
+                t.resetPos();
+            }
+        } else if (!rangeOk && t.chunks() != 1) {
+            long oldDone = t.downloaded();
+            if (oldDone > 0) doneBytes.addAndGet(-oldDone);
+            deleteChunkFiles(t);
+            t.pos = new long[]{0};
         }
         File tmp = partFile(t);
         File parent = tmp.getParentFile();
@@ -4220,16 +4299,26 @@ public class MainActivity extends Activity {
             List<Future<?>> futures = new ArrayList<>();
             final CountDownLatch chunkDone = new CountDownLatch(todo.size());
             final AtomicInteger chunkStarted = new AtomicInteger(0);   // P2-2：跟踪已启动块数，避免 cancel 后 latch 白等
-            final String fMirror = mirrorUrl, fDirect = directUrl;
+            final List<String> fMirrors = new ArrayList<>(mirrors);
+            if (!fMirrors.contains(directUrl)) fMirrors.add(directUrl);
+            final int concurrency = Math.max(1, Math.min(effThreads, AUTO_CONCURRENCY));
+            final java.util.concurrent.Semaphore gate = new java.util.concurrent.Semaphore(concurrency);
             for (final int idx : todo) {
                 futures.add(pool.submit(new Runnable() {
                     @Override public void run() {
                         chunkStarted.incrementAndGet();
+                        boolean acquired = false;
                         try {
-                            downloadRange(t, idx, fMirror, fDirect, chunkFile(t, idx));
+                            gate.acquire();
+                            acquired = true;
+                            downloadRange(t, idx, fMirrors, directUrl, chunkFile(t, idx));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(ie);
                         } catch (Exception e) {
                             throw new RuntimeException(e);
                         } finally {
+                            if (acquired) gate.release();
                             chunkDone.countDown();
                         }
                     }
@@ -4278,12 +4367,12 @@ public class MainActivity extends Activity {
                     appendLog("服务器不支持分块，改单流下载: " + t.name);
                     long dl = t.downloaded();
                     if (dl > 0) doneBytes.addAndGet(-dl);
+                    deleteChunkFiles(t);
                     t.rangeOk = false;
                     t.pos = new long[]{0};
                     t.aborted = false;
                     t.etag = "";
                     t.generation++;
-                    deleteChunkFiles(t);
                     multi = false;
                 } else if (hasFatalHttp(chunkError)) {
                     throw new FatalHttpException(rootMsg(chunkError));
@@ -4300,27 +4389,34 @@ public class MainActivity extends Activity {
                 t.pos[0] = 0;
             }
             if (cancelled || paused) return;
-            singleStream(t, mirrorUrl, directUrl, tmp);
+            singleStream(t, mirrors, directUrl, tmp);
         }
         if (cancelled || paused) return;
         finalizeTask(t, tmp);
     }
 
-    /** 单流下载：续传、失败重试（上限 MAX_RETRY）、镜像失败切直连、结束必须做长度校验 */
-    private void singleStream(Task t, String mirrorUrl, String directUrl, File tmp) throws Exception {
+    /** 单流下载：续传、失败重试（上限 MAX_RETRY）、镜像轮换、结束必须做长度校验 */
+    private void singleStream(Task t, List<String> mirrorsIn, String directUrl, File tmp) throws Exception {
         final int gen = t.generation;
-        String url = mirrorUrl;
+        List<String> candidates = new ArrayList<>();
+        if (mirrorsIn != null) {
+            for (String m : mirrorsIn) {
+                if (m != null && !m.isEmpty() && !candidates.contains(m)) candidates.add(m);
+            }
+        }
+        if (!candidates.contains(directUrl)) candidates.add(directUrl);
+        int candIdx = 0;
+        String url = candidates.get(0);
         int retry = 0;
-        boolean switched = false;
+        int totalFail = 0;
+        int fatalSwitch = 0;
         while (true) {
             if (isChunkStopped(t, gen)) return;
             HttpURLConnection conn = null;
             try {
                 long pos = t.pos[0];
-                String openUrl = (!switched && t.finalUrl != null && !t.finalUrl.isEmpty()
-                        && url.equals(mirrorUrl)) ? t.finalUrl : url;
                 String ifRange = (!t.etag.isEmpty()) ? t.etag : t.lastModified;
-                conn = open(openUrl, pos > 0 ? "bytes=" + pos + "-" : null, ifRange);
+                conn = open(url, pos > 0 ? "bytes=" + pos + "-" : null, ifRange);
                 int code = conn.getResponseCode();
                 noteValidators(t, conn);
                 if (code == 200 && pos > 0) {
@@ -4340,7 +4436,6 @@ public class MainActivity extends Activity {
                 } else {
                     long len = contentLength(conn);
                     if (len == 0) {
-                        // P3-4：明确 0 字节文件视为成功，避免「未读到任何数据」误判失败
                         if (t.size <= 0) t.size = 0;
                         return;
                     }
@@ -4391,46 +4486,32 @@ public class MainActivity extends Activity {
                 }
                 return;
             } catch (FatalHttpException e) {
-                // Issue #9：镜像中途 403/410 未必是死链（签名过期/限流），先切直连再判 Fatal
                 if (e.httpCode == 403 || e.httpCode == 410) {
-                    if (!switched && !url.equals(directUrl)) {
-                        url = directUrl;
-                        switched = true;
-                        retry = 0;
-                        t.clearValidators();
-                        appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，切换直连: " + t.name);
-                        continue;
-                    }
-                    // P1-1 / Issue #1：直连模式缓存签名 URL 过期，清缓存后重走原始 URL
-                    if (t.finalUrl != null && !t.finalUrl.isEmpty() && retry < MAX_RETRY) {
-                        t.clearValidators();
-                        retry++;
-                        appendLog("缓存地址失效(HTTP " + e.httpCode + ")，清空缓存重试(" + retry + "/" + MAX_RETRY + "): " + t.name);
-                        if (!backoffSleep(t, retry)) return;
-                        continue;
-                    }
+                    fatalSwitch++;
+                    if (fatalSwitch > candidates.size() * 2) throw e;
+                    candIdx = (candIdx + 1) % candidates.size();
+                    url = candidates.get(candIdx);
+                    t.clearValidators();
+                    appendLog("单流切换线路(HTTP " + e.httpCode + "): " + hostOf(url) + " " + t.name);
+                    continue;
                 }
                 throw e;
             } catch (Exception e) {
                 if (isChunkStopped(t, gen)) return;
                 retry++;
+                totalFail++;
                 int fails = t.bumpConnFail();
                 if (fails == 3 && !sessionMirrorOn) {
-                    appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
+                    appendLog("提示：持续超时/失败，建议检查网络或开启镜像加速（抽屉 → 下载参数 → 镜像加速）");
                 }
-                if (!switched && retry >= 2 && !url.equals(directUrl)) {
-                    url = directUrl;
-                    switched = true;
-                    retry = 0;
-                    t.clearValidators();
-                    appendLog("单流切换直连: " + t.name);
-                    continue;
+                if (totalFail > MAX_RETRY * Math.max(1, candidates.size())) {
+                    throw new RetryExhaustedException("单流重试 " + totalFail + " 次仍失败（" + t.name + "）：" + rootMsg(e));
                 }
-                if (retry > MAX_RETRY) {
-                    throw new RetryExhaustedException("单流重试 " + MAX_RETRY + " 次仍失败（" + t.name + "）：" + rootMsg(e));
-                }
-                appendLog("单流重试(" + retry + "/" + MAX_RETRY + ") " + t.name + " @" + t.pos[0] + " : " + rootMsg(e));
-                if (!backoffSleep(null, retry)) return;
+                candIdx = (candIdx + 1) % candidates.size();
+                url = candidates.get(candIdx);
+                t.clearValidators();
+                appendLog("单流重试/换线路(" + totalFail + ") " + hostOf(url) + " " + t.name + " @" + t.pos[0] + " : " + rootMsg(e));
+                if (!backoffSleep(t, Math.min(retry, MAX_RETRY))) return;
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -4444,14 +4525,23 @@ public class MainActivity extends Activity {
     }
 
     /** 下载任务 t 的第 idx 块到独立临时文件（file = name.part.idx）。
-     *  服务器忽略 Range 抛 NoRangeException；超过 MAX_RETRY 抛 RetryExhaustedException。 */
-    private void downloadRange(Task t, int idx, String mirrorUrl, String directUrl, File file) throws Exception {
+     *  服务器忽略 Range 抛 NoRangeException；失败时在镜像列表里轮换，最后才用直连。 */
+    private void downloadRange(Task t, int idx, List<String> mirrorsIn, String directUrl, File file) throws Exception {
         final int gen = t.generation;
         final long start = t.start(idx);
         final long end = t.end(idx);
-        String url = mirrorUrl;
+        List<String> candidates = new ArrayList<>();
+        if (mirrorsIn != null) {
+            for (String m : mirrorsIn) {
+                if (m != null && !m.isEmpty() && !candidates.contains(m)) candidates.add(m);
+            }
+        }
+        if (!candidates.contains(directUrl)) candidates.add(directUrl);
+        int candIdx = candidates.size() <= 1 ? 0 : idx % Math.min(candidates.size(), 3);
+        String url = candidates.get(candIdx);
         int retry = 0;
-        boolean switched = false;
+        int totalFail = 0;
+        int fatalSwitch = 0;
         RandomAccessFile raf = new RandomAccessFile(file, "rw");
         try {
             if (t.pos[idx] <= start) {
@@ -4462,12 +4552,18 @@ public class MainActivity extends Activity {
                 HttpURLConnection conn = null;
                 try {
                     long from = t.pos[idx];
-                    String openUrl = (!switched && t.finalUrl != null && !t.finalUrl.isEmpty()
-                            && url.equals(mirrorUrl)) ? t.finalUrl : url;
-                    String ifRange = (!t.etag.isEmpty()) ? t.etag : t.lastModified;
-                    conn = open(openUrl, "bytes=" + from + "-" + end, ifRange);
+                    // 不再使用 probe 缓存的 finalUrl（避免 302 后绕过镜像），分块请求不带 If-Range
+                    conn = open(url, "bytes=" + from + "-" + end, null);
                     int code = conn.getResponseCode();
-                    if (code == 200) throw new NoRangeException("服务器忽略Range");
+                    if (code == 200) {
+                        if (candIdx + 1 < candidates.size()) {
+                            candIdx++;
+                            url = candidates.get(candIdx);
+                            appendLog("线路忽略 Range，换下一线路: " + hostOf(url) + " 块" + (idx + 1));
+                            continue;
+                        }
+                        throw new NoRangeException("服务器忽略Range");
+                    }
                     if (code != 206) {
                         checkFatalHttp(code);
                         throw new IOException("HTTP " + code);
@@ -4501,49 +4597,34 @@ public class MainActivity extends Activity {
                 } catch (NoRangeException e) {
                     throw e;
                 } catch (FatalHttpException e) {
-                    // Issue #9：镜像中途 403/410 先切直连（含 validator 清理，防止 If-Range 误降级）
                     if (e.httpCode == 403 || e.httpCode == 410) {
-                        if (!switched && !url.equals(directUrl)) {
-                            url = directUrl;
-                            switched = true;
-                            retry = 0;
-                            t.clearValidators();
-                            appendLog("镜像拒绝访问(HTTP " + e.httpCode + ")，分块切换直连: " + t.name + " 块" + (idx + 1));
-                            continue;
-                        }
-                        // P1-1 / Issue #1：直连模式缓存签名 URL 过期，清缓存重走原始 URL
-                        if (t.finalUrl != null && !t.finalUrl.isEmpty() && retry < MAX_RETRY) {
-                            t.clearValidators();
-                            retry++;
-                            appendLog("缓存地址失效(HTTP " + e.httpCode + ")，清空缓存重试(" + retry + "/" + MAX_RETRY + "): "
-                                    + t.name + " 块" + (idx + 1));
-                            if (!backoffSleep(t, retry)) return;
-                            continue;
-                        }
+                        fatalSwitch++;
+                        if (fatalSwitch > candidates.size() * 2) throw e;
+                        candIdx = (candIdx + 1) % candidates.size();
+                        url = candidates.get(candIdx);
+                        t.clearValidators();
+                        appendLog("分块切换线路(HTTP " + e.httpCode + "): " + hostOf(url) + " " + t.name + " 块" + (idx + 1));
+                        continue;
                     }
                     throw e;
                 } catch (Exception e) {
                     if (isChunkStopped(t, gen)) return;
                     retry++;
+                    totalFail++;
                     int fails = t.bumpConnFail();
                     if (fails == 3 && !sessionMirrorOn) {
-                        appendLog("提示：直连持续超时/失败，建议打开镜像加速（抽屉 → 下载参数 → 镜像加速）或检查网络");
+                        appendLog("提示：持续超时/失败，建议检查网络或开启镜像加速");
                     }
-                    if (!switched && retry >= 2 && !url.equals(directUrl)) {
-                        url = directUrl;
-                        switched = true;
-                        retry = 0;
-                        t.clearValidators();
-                        appendLog("分块切换直连: " + t.name + " 块" + (idx + 1));
-                        continue;
-                    }
-                    if (retry > MAX_RETRY) {
-                        throw new RetryExhaustedException("分块重试 " + MAX_RETRY + " 次仍失败（"
+                    if (totalFail > MAX_RETRY * Math.max(1, candidates.size())) {
+                        throw new RetryExhaustedException("分块重试 " + totalFail + " 次仍失败（"
                                 + t.name + " 块" + (idx + 1) + "）：" + rootMsg(e));
                     }
-                    appendLog("分块重试(" + retry + "/" + MAX_RETRY + ") " + t.name
+                    candIdx = (candIdx + 1) % candidates.size();
+                    url = candidates.get(candIdx);
+                    t.clearValidators();
+                    appendLog("分块重试/换线路(" + totalFail + ") " + hostOf(url) + " " + t.name
                             + " 块" + (idx + 1) + " @" + t.pos[idx] + " : " + rootMsg(e));
-                    if (!backoffSleep(t, retry)) return;
+                    if (!backoffSleep(t, Math.min(retry, MAX_RETRY))) return;
                 } finally {
                     if (conn != null) conn.disconnect();
                 }
