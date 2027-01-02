@@ -2,7 +2,7 @@
 
 Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接，分块多线程下载到系统「下载」目录。
 
-- 当前版本：4.0（versionCode 41）
+- 当前版本：4.0.1（versionCode 42）
 - 最低系统：Android 5.0（API 21）
 - 技术栈：纯 Java + 原生 Android SDK，无第三方依赖
 
@@ -26,9 +26,9 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ## 下载安装
 
-最新安装包：[release/Shanzai-4.0-vc41.apk](release/Shanzai-4.0-vc41.apk)（283,623 字节，SHA-256 `7bedf9213670d7d9df1b24ae3f2d5193a7d2c6a6a2185fc9e20e6bf53d61d302`）。
+最新安装包：[release/Shanzai-4.0.1-vc42.apk](release/Shanzai-4.0.1-vc42.apk)（283,623 字节，SHA-256 `2e113dbb21bd2792a2baed569b42a78a44d334c07d5c558bb7513668f131a844`）。
 
-- 同为 GitHub Release [v4.0-vc41](../../releases/tag/v4.0-vc41) 的附件，可直接下载
+- 同为 GitHub Release [v4.0.1-vc42](../../releases/tag/v4.0.1-vc42) 的附件，可直接下载
 - 要求 Android 5.0（API 21）及以上；首次安装需在系统设置中允许「安装未知应用」
 - 首次安装 2.5 及以上版本后可自动接收后续版本更新，不必再手动下载
 - 镜像加速的开关与前缀会自动记住，重启后保持；自动更新检查在直连 GitHub 时始终走官方 API，下载资产时遵循镜像开关
@@ -59,10 +59,10 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 ```text
 .
-├── app/                            当前源码（4.0 / versionCode 41）
+├── app/                            当前源码（4.0.1 / versionCode 42）
 ├── build.sh                        构建脚本（aapt2 + ECJ + d8 + apksigner）
 ├── gen_icon.py                     图标生成脚本
-├── release/                        正式安装包（4.0 / vc41）
+├── release/                        正式安装包（4.0.1 / vc42）
 ├── deliverables/                   3.2 全量源码深度审查报告
 ├── docs/                           当前文档（3.2 审查、回归清单、提交提示词）
 ├── scripts/                        仓库协作脚本
@@ -93,6 +93,7 @@ Android 多线程下载器：解析网页或 DeepSeek 分享中的下载链接�
 
 | 版本 | versionCode | 主要变化 |
 |---|---|---|
+| 4.0.1 | 42 | 界面：状态栏/导航栏/窗口背景统一为 #0B0F1A（自定义主题 ShanzaiTheme），消除顶部黑边，顺带修掉冷启动闪白屏 |
 | 4.0 | 41 | 预置 4 条常驻订阅（MAA / 终末地 ok-ef / DSH-Go / DSHA，首次升级自动播种+恢复默认按钮，APK 校验包名与版本后通知点击安装）；项目地址统一解析（仓库页/releases/latest/tag → API 优先→HTML 回退→源码包兜底），禁止把网页当候选 |
 | 3.9 | 40 | 404 诊断：指定 tag 的 Release 直链下载与二次解析均失败时，自动查仓库最新 Release 的 tag 与资产名，给出可操作提示，不再只报 HTTP 404 |
 | 3.8 | 39 | 直链不再先查 API；镜像并行测速（5 秒上限、64KB）；2MB 固定分块 + 24 并发 + 多镜像轮转；分块失败换镜像而非直连；去掉 finalUrl 绕过镜像 |
